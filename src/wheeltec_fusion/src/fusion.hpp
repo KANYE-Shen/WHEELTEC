@@ -180,6 +180,28 @@ inline std::vector<int> remapPasses(const std::vector<int> &old, int old_width,
   return passes;
 }
 
+// Narrow foreground silhouettes must have measured background on both sides.
+inline bool thinReturn(const std::vector<float> &ranges, size_t i) {
+  const float l = ranges[i - 2], r = ranges[i + 2];
+  return std::isfinite(l) && std::isfinite(r) && std::min(l, r) > ranges[i] + .18f;
+}
+
+struct Parallax {
+  int last = 0, votes = 0;
+  cv::Point2f first;
+  bool moved = false;
+  void observe(int frame, Pose p) {
+    if (last == frame)
+      return;
+    if (!votes)
+      first = cv::Point2f(p.x, p.y);
+    moved |= std::hypot(first.x - p.x, first.y - p.y) >= .18;
+    last = frame;
+    ++votes;
+  }
+  bool confirmed() const { return moved && votes >= 4; }
+};
+
 struct Evidence {
   int hits = 0, free = 0, last_hit = 0, last_free = 0;
   void hit(int frame) {

@@ -10,12 +10,12 @@ collision_monitor:
     polygons: [StopZone, SlowdownZone]
     StopZone:
       type: polygon
-      points: [0.18, 0.145, 0.18, -0.145, -0.18, -0.145, -0.18, 0.145]
+      points: [0.225, 0.145, 0.225, -0.145, -0.165, -0.145, -0.165, 0.145]
       action_type: stop
       max_points: 2
     SlowdownZone:
       type: polygon
-      points: [0.32, 0.22, 0.32, -0.22, -0.22, -0.22, -0.22, 0.22]
+      points: [0.42, 0.22, 0.42, -0.22, -0.17, -0.22, -0.17, 0.22]
       action_type: slowdown
       max_points: 2
       slowdown_ratio: 0.45

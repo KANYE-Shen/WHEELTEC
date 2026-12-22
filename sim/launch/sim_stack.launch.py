@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -20,17 +20,34 @@ def generate_launch_description():
                     camera_pitch_error_deg='0.0', skid_noise='1.0', dropout='auto')
     args = [DeclareLaunchArgument(k, default_value=v) for k, v in defaults.items()]
     args.append(DeclareLaunchArgument('unmasked_baseline', default_value='false'))
+    args.append(DeclareLaunchArgument('explore', default_value='false'))
+    args.append(DeclareLaunchArgument('map_save_prefix', default_value='/tmp/wheeltec_stage1'))
+    args.append(DeclareLaunchArgument('explore_timeout_s', default_value='170.0'))
     world = IncludeLaunchDescription(PythonLaunchDescriptionSource(str(HERE / 'sim_world.launch.py')),
                                      launch_arguments={k: LaunchConfiguration(k) for k in defaults}.items())
+    return LaunchDescription([*args, world, OpaqueFunction(function=stack)])
+
+
+def stack(context):
+    explore = IfCondition(LaunchConfiguration('explore')).evaluate(context)
+    explorer = Node(package='wheeltec_explore', executable='explorer_node', name='explorer_node',
+                    condition=IfCondition(LaunchConfiguration('explore')),
+                    parameters=[str(CFG / 'explore_v2.yaml'), {'use_sim_time': True, 'autostart': True,
+                                'explore_timeout_s': LaunchConfiguration('explore_timeout_s'),
+                                'map_save_prefix': LaunchConfiguration('map_save_prefix')}])
     perception = ComposableNodeContainer(
         name='perception_container', namespace='', package='rclcpp_components',
         executable='component_container_mt', output='screen',
         composable_node_descriptions=[
             ComposableNode(package='wheeltec_fusion', plugin='wheeltec_fusion::'+cls,
-                           parameters=[{'use_sim_time': True}], extra_arguments=IPC)
+                           parameters=[{'use_sim_time': True, **(
+                               {'confirm_thin_returns': explore}
+                               if cls == 'PoseGraphMapFuserNode' else {})}], extra_arguments=IPC)
             for cls in ('DynamicMaskNode', 'AstraObstacleFilterNode', 'PoseGraphMapFuserNode')])
+    remaps = [('/map', '/map_slam'),
+              ('/slam_toolbox/serialize_map', '/slam_toolbox/serialize_pose_graph')]
     slam = Node(package='wheeltec_slam', executable='motion_gated_slam',
-                parameters=[str(CFG / 'slam_v2.yaml')], remappings=[('/map', '/map_slam')])
+                parameters=[str(CFG / 'slam_v2.yaml')], remappings=remaps)
     # Independent control on the same scan stream. Never broadcast a second map TF.
     baseline = Node(package='wheeltec_slam', executable='motion_gated_slam', namespace='baseline',
                     condition=IfCondition(LaunchConfiguration('unmasked_baseline')),
@@ -43,10 +60,14 @@ def generate_launch_description():
         ('behavior_server', 'nav2_behaviors', 'behavior_server::BehaviorServer'),
         ('bt_navigator', 'nav2_bt_navigator', 'nav2_bt_navigator::BtNavigator'),
         ('map_saver_server', 'nav2_map_server', 'nav2_map_server::MapSaver')]
+    configs = [NAV]
+    transient = {'behavior_server', 'bt_navigator', 'map_saver_server'}
+    if explore:
+        configs.append(str(CFG / 'explore_v2.yaml'))
     components = [ComposableNode(
-        name=name, package=package, plugin=plugin, parameters=[NAV],
-        # Humble behavior and BT plugins create transient-local endpoints.
-        extra_arguments=[] if name in ('behavior_server', 'bt_navigator') else IPC,
+        name=name, package=package, plugin=plugin, parameters=configs,
+        # These Humble components create transient-local endpoints.
+        extra_arguments=[] if name in transient else IPC,
         remappings=[('cmd_vel', '/cmd_vel_nav')] if name in ('controller_server', 'behavior_server') else [])
         for name, package, plugin in servers]
     components.append(ComposableNode(
@@ -57,9 +78,10 @@ def generate_launch_description():
     nav = ComposableNodeContainer(
         name='nav2_container', namespace='', package='rclcpp_components',
         executable='component_container_isolated', output='screen',
-        arguments=['--ros-args', '--params-file', NAV], composable_node_descriptions=components)
+        arguments=['--ros-args'] + [arg for cfg in configs for arg in ('--params-file', cfg)],
+        composable_node_descriptions=components)
     mux = Node(package='twist_mux', executable='twist_mux', name='twist_mux',
                parameters=[str(CFG / 'twist_mux.yaml')], remappings=[('cmd_vel_out', '/cmd_vel_mux')])
     monitor = Node(package='nav2_collision_monitor', executable='collision_monitor',
                    name='collision_monitor', parameters=[str(CFG / 'collision_monitor.yaml')])
-    return LaunchDescription([*args, world, perception, slam, baseline, mux, monitor, nav])
+    return [perception, slam, baseline, mux, monitor, nav, explorer]

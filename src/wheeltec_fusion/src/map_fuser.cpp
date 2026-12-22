@@ -15,13 +15,16 @@ struct DepthKeyframe {
   std::array<float, 64> floor{};
   int anchor = -1;
   Pose relative;
+  std::vector<cv::Point2f> thin;
 };
 class PoseGraphMapFuserNode : public rclcpp::Node {
   tf2_ros::Buffer tf{get_clock()};
   tf2_ros::TransformListener listener{tf};
   rclcpp::Subscription<Grid>::SharedPtr maps;
   rclcpp::Subscription<Cloud>::SharedPtr clouds;
-  rclcpp::Subscription<LaserScan>::SharedPtr scans, floors;
+  rclcpp::Subscription<LaserScan>::SharedPtr scans, floors, silhouettes;
+  LaserScan::ConstSharedPtr raw_scan;
+  std::vector<Parallax> parallax;
   rclcpp::Subscription<Graph>::SharedPtr graph;
   rclcpp::Publisher<Grid>::SharedPtr output;
   Latency latency{create_publisher<Scalar>("/fusion/map_ms", 10)};
@@ -89,7 +92,7 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
           std::abs(std::remainder(odom.a - last.odom.a, 2 * CV_PI)) < yaw)
         return;
     }
-    DepthKeyframe f{t, odom, correction * odom, {}, {}, -1, {}};
+    DepthKeyframe f{t, odom, correction * odom, {}, {}, -1, {}, {}};
     anchor(f);
     int radius = cvCeil(far / .03);
     cv::Mat1b used(2 * radius + 1, 2 * radius + 1, uint8_t(0));
@@ -109,6 +112,23 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
     }
     if (floor && floor->header.stamp == cloud.header.stamp && floor->ranges.size() == 64)
       std::copy_n(floor->ranges.begin(), 64, f.floor.begin());
+    // Keep the original acquisition transform and the same graph anchor as
+    // depth. One scan can contribute at most one vote per cell and keyframe.
+    if (raw_scan && std::abs(seconds(raw_scan->header.stamp) - t) < .2) {
+      auto scan = std::move(raw_scan);
+      try {
+        auto laser = odom.inverse() * pose("odom_combined", "laser", scan->header.stamp);
+        for (size_t i = 2; i + 2 < scan->ranges.size(); ++i) {
+          float r = scan->ranges[i];
+          if (!(r > scan->range_min && r < scan->range_max) || !thinReturn(scan->ranges, i))
+            continue;
+          double a = scan->angle_min + i * scan->angle_increment;
+          f.thin.emplace_back(laser.apply(r * cos(a), r * sin(a)));
+        }
+      } catch (const tf2::TransformException &) {
+        // The laser may be ahead of EKF interpolation. Retain the depth frame.
+      }
+    }
     frames.push_back(std::move(f));
     if (frames.size() > capacity)
       frames.pop_front();
@@ -191,12 +211,19 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
     raw = m;
     auto grid = std::make_unique<Grid>(*raw);
     evidence.assign(passes.size(), {});
+    if (silhouettes)
+      parallax.assign(m->data.size(), {});
     int frame = 0;
     for (auto &f : frames) {
       ++frame;
       auto node = nodes.find(f.anchor);
       f.map = node == nodes.end() ? correction * f.odom : node->second * f.relative;
       auto p = origin * f.map;
+      for (auto pt : f.thin) {
+        auto q = cell(p.apply(pt.x, pt.y));
+        if (q.inside(cv::Rect({}, size)))
+          parallax[index(q)].observe(frame, p);
+      }
       for (auto pt : f.points) {
         auto q = cell(p.apply(.03 * pt.x, .03 * pt.y));
         if (q.inside(cv::Rect({}, size)))
@@ -212,6 +239,8 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
         passes[i] = 0;
       value = evidence[i].fuse(value, value >= 50 && evidence[i].free >= 2 && isolated(i),
                                passes[i], confirm, carve);
+      if (silhouettes && parallax[i].confirmed())
+        value = 100;
     }
     output->publish(std::move(grid));
     latency.record(start, get_logger());
@@ -247,6 +276,11 @@ public:
           pending = m;
           floor = latest_floor;
         });
+    if (declare_parameter("confirm_thin_returns", false))
+      silhouettes = create_subscription<LaserScan>("/scan", qos, [this](LaserScan::ConstSharedPtr m) {
+        std::lock_guard lock(mtx);
+        raw_scan = m;
+      });
     scans =
         create_subscription<LaserScan>("/scan_static", qos, [this](LaserScan::ConstSharedPtr m) {
           std::lock_guard lock(mtx);

@@ -1,0 +1,455 @@
+"""Grid coordinates are (column, row), at cell centres. Public goals are in map metres."""
+from dataclasses import dataclass
+from math import atan2, cos, radians, sin
+from time import perf_counter
+
+import cv2
+import numpy as np
+
+FOV = radians(58.4)
+# Pedestrian radius + corner sweep + goal tolerance + ~7 cm margin.
+STOP_CLEARANCE = .62
+LIVE_WINDOW = .9
+K3 = np.ones((3, 3), np.uint8)
+
+
+@dataclass(frozen=True)
+class Geometry:
+    shape: tuple
+    res: float
+    origin: tuple
+
+    def cells(self, x, y):
+        ox, oy, a = self.origin
+        x, y = x-ox, y-oy
+        return ((x*cos(a)+y*sin(a))/self.res-.5, (y*cos(a)-x*sin(a))/self.res-.5)
+
+    def world(self, u, v):
+        ox, oy, a = self.origin
+        x, y = (u+.5)*self.res, (v+.5)*self.res
+        return ox+x*cos(a)-y*sin(a), oy+x*sin(a)+y*cos(a)
+
+    def inside(self, u, v):
+        h, w = self.shape
+        return (u >= 0) & (v >= 0) & (u < w) & (v < h)
+
+
+class AstraCoverage:
+    geometry = None
+
+    def align(self, geometry):
+        old = self.geometry
+        if old == geometry:
+            return
+        bitmap = np.zeros(geometry.shape, np.uint8)
+        if old:
+            v, u = np.nonzero(self.seen)
+        self.geometry, self.seen = geometry, bitmap
+        if old:
+            self._project(*old.world(u, v))
+
+    def _project(self, x, y):
+        u, v = np.rint(self.geometry.cells(x, y)).astype(np.int32)
+        valid = self.geometry.inside(u, v)
+        self.seen[v[valid], u[valid]] = 1
+
+    def mark(self, pose, points):
+        x, y, yaw = pose
+        a, b = points.T
+        r = np.hypot(a, b)
+        ok = (r >= .62) & (r <= 2.5)
+        a, b = a[ok], b[ok]
+        self._project(x+a*cos(yaw)-b*sin(yaw), y+b*cos(yaw)+a*sin(yaw))
+
+    def update(self, pose, ranges):
+        g = self.geometry
+        x, y, yaw = pose
+        r = np.asarray(ranges)
+        valid = np.isfinite(r) & (r >= .65)
+        angles = np.linspace(-FOV/2, FOV/2, r.size+1) + yaw-g.origin[2]
+        rays = np.column_stack((np.cos(angles), np.sin(angles))) / g.res
+        start = np.array(g.cells(x, y))
+        inner = start + .62*rays
+        length = np.where(valid, np.minimum(r, 2.45), 0)[:, None]
+        quads = np.stack((inner[:-1], start+length*rays[:-1],
+                          start+length*rays[1:], inner[1:]), axis=1)
+        # Fixed sensor sectors, independent of raster dimensions. OpenCV scan converts.
+        for sector in np.rint(quads[valid]*256).astype(np.int32):
+            cv2.fillConvexPoly(self.seen, sector, 1, shift=8)
+
+
+def reachability(grid, g, pose, clearance):
+    esdf = cv2.distanceTransform((grid < 50).astype(np.uint8), cv2.DIST_L2, 5)*g.res
+    safe = (grid >= 0) & (grid < 50) & (esdf >= clearance)
+    _, labels = cv2.connectedComponents(safe.astype(np.uint8), connectivity=8)
+    x, y = g.cells(*pose[:2])
+    u, v = round(x), round(y)
+    if not g.inside(u, v) or not safe[v, u]:
+        rows, cols = np.nonzero(safe)
+        d2 = (cols-x)**2 + (rows-y)**2
+        if not d2.size or d2.min() > (.45/g.res)**2:
+            return esdf, np.zeros_like(safe)
+        i = d2.argmin()
+        u, v = cols[i], rows[i]
+    return esdf, labels == labels[v, u]
+
+
+def components(mask, minimum, maximum=np.inf):
+    _, _, stats, centres = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    sizes = stats[1:, cv2.CC_STAT_AREA]
+    ok = (sizes >= minimum) & (sizes <= maximum)
+    return np.column_stack((centres[1:][ok], sizes[ok]))
+
+
+def sight(blocked, x, y, u, v, skip=0):
+    """Batched, half-cell ray sampling. Exclude the target itself."""
+    dx, dy = u-x, v-y
+    n = max(2, int(np.ceil(np.hypot(dx, dy).max()*2)))
+    t = np.arange(1, n)[:, None]/n
+    col = np.rint(x+t*dx).astype(np.int32)
+    row = np.rint(y+t*dy).astype(np.int32)
+    hit = blocked[row, col]
+    if skip:
+        hit &= (1-t)*np.hypot(dx, dy) > skip
+    return ~hit.any(axis=0)
+
+
+@dataclass
+class Plan:
+    kind: str
+    target: tuple | None
+    coverage_ratio: float
+    astra_coverage_ratio: float
+    frontier_count: int
+    uncovered_count: int
+    plan_ms: float
+
+
+def pedestrian_centres(ranges, angles):
+    """Candidate torso/leg arcs on a horizontal scan, including outside camera FOV."""
+    idx = np.flatnonzero(np.isfinite(ranges) & (ranges > .2) & (ranges < 5.))
+    r = ranges[idx]
+    cuts = np.flatnonzero((np.diff(idx) > 3) | (abs(np.diff(r)) > .14))+1
+    start, end = np.r_[0, cuts], np.r_[cuts, r.size]-1
+    long = end-start >= 5
+    a, b = start[long], end[long]
+    mid = (a+b)//2
+    theta = .5*(angles[idx[a]]+angles[idx[b]])
+    d = r[mid]+.20
+    width = 2*d*np.sin(.5*(angles[idx[b]]-angles[idx[a]]))
+    curved = (r[a]+r[b])*.5-r[mid]
+    ok = (np.minimum(r[a], r[b])-r[mid] > .015) & (width > .28) & (width < .53) & (curved > .025) & (curved < .24)
+    return np.column_stack((d*np.cos(theta), d*np.sin(theta)))[ok]
+
+
+class Planner:
+    def __init__(self, safe_clearance_m=.22, min_frontier_cells=4, min_uncovered_cells=12,
+                 target_astra_coverage=.85, gaze_enabled=True, gaze_cooldown_s=60.,
+                 gaze_min_range_m=.75, gaze_max_range_m=2.4):
+        self.clearance = safe_clearance_m
+        self.min_frontier, self.min_uncovered = min_frontier_cells, min_uncovered_cells
+        self.threshold = target_astra_coverage
+        self.gaze_enabled, self.cooldown = gaze_enabled, gaze_cooldown_s
+        self.near, self.far = gaze_min_range_m, gaze_max_range_m
+        self.gazes = {}
+        self.failures = []
+        self.deferred = []
+        self.visits = []
+        self.pedestrians = {}
+        self.edges = None
+
+    def scan_edges(self, pose, ranges, angles):
+        # A thin leg can subtend just one beam, which SLAM's speckle filter
+        # deliberately drops. Use these edges for looking only, never mapping.
+        x, y, a = pose
+        r = np.where(np.isfinite(ranges), ranges, np.inf)
+        isolated = (r < self.far) & (r > self.near) & (np.roll(r, 2) > r+.2) & (np.roll(r, -2) > r+.2)
+        d, theta = r[isolated], angles[isolated]+a
+        self.edges = x+.03163*cos(a)+d*np.cos(theta), y+.03163*sin(a)+d*np.sin(theta)
+
+    def track(self, pose, centres, now):
+        x, y, yaw = pose
+        for a, b in centres:
+            px = x+(a+.03163)*cos(yaw)-b*sin(yaw)
+            py = y+(a+.03163)*sin(yaw)+b*cos(yaw)
+            self.pedestrians[round(px, 1), round(py, 1)] = now
+
+    def traffic(self, g, now):
+        self.pedestrians = {p: t for p, t in self.pedestrians.items() if now-t < 100.}
+        if not self.pedestrians:
+            return None
+        u, v = np.rint(g.cells(*np.asarray(list(self.pedestrians)).T)).astype(int)
+        valid = g.inside(u, v)
+        # Stationary corners also produce short curved arcs. Only retain a
+        # corridor after adjacent detections span at least 30 cm of travel.
+        tracks = np.zeros(g.shape, np.uint8)
+        tracks[v[valid], u[valid]] = 1
+        radius = max(1, round(.10/g.res))
+        kernel = np.ones((2*radius+1, 2*radius+1), np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(tracks, kernel))
+        moving = (stats[:, 2:4].max(axis=1)-2*radius-1)*g.res >= .30
+        tracks &= moving[labels]
+        if not tracks.any():
+            return None
+        return cv2.distanceTransform(1-tracks, cv2.DIST_L2, 5)*g.res
+
+    def fail(self, target, now):
+        x, y = target[:2]
+        repeat = any((x-u)**2+(y-v)**2 < .45**2 for u, v, _ in self.failures)
+        self.failures.append((x, y, np.inf if repeat else now+90))
+
+    def record_gaze(self, target, now):
+        self.gazes[tuple(np.rint(np.array(target[:2])/.35))] = now+self.cooldown
+
+    def _gaze(self, grid, g, pose, seen, now):
+        occupied = grid >= 50
+        _, labels, stats, centres = cv2.connectedComponentsWithStats(occupied.astype(np.uint8), connectivity=8)
+        ids = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] <= 8)+1
+        u, v = centres[ids].T
+        # Unseen object edges supply saccades even when LiDAR merges nearby legs.
+        edge = occupied & (cv2.dilate(seen, K3) == 0) & (stats[labels, cv2.CC_STAT_AREA] > 8)
+        ey, ex = np.nonzero(edge)
+        u, v = np.r_[u, ex], np.r_[v, ey]
+        ids = np.r_[ids, labels[ey, ex]]
+        if self.edges is not None:
+            ex, ey = np.rint(g.cells(*self.edges)).astype(int)
+            inside = g.inside(ex, ey)
+            ex, ey = ex[inside], ey[inside]
+            u, v = np.r_[u, ex], np.r_[v, ey]
+            ids = np.r_[ids, labels[ey, ex]]
+        x, y = g.world(u, v)
+        d = np.hypot(x-pose[0], y-pose[1])
+        a = np.arctan2(y-pose[1], x-pose[0])
+        turn = np.arccos(np.clip(np.cos(a-pose[2]), -1, 1))
+        confirmed = seen[np.rint(v).astype(int), np.rint(u).astype(int)]
+        ok = (d >= self.near) & (d <= self.far) & (turn > FOV/2) & (confirmed == 0)
+        for (i, j), expiry in self.gazes.items():
+            if expiry > now:
+                ok &= (np.rint(x/.35) != i) | (np.rint(y/.35) != j)
+        idx = np.flatnonzero(ok)
+        if idx.size:
+            rx, ry = g.cells(*pose[:2])
+            dx, dy = u[idx]-rx, v[idx]-ry
+            t = np.arange(1, int(2*self.far/g.res))[:, None]*g.res/(2*self.far)
+            hits = labels[np.rint(ry+t*dy).astype(int), np.rint(rx+t*dx).astype(int)]
+            idx = idx[~((hits > 0) & (hits != ids[idx])).any(axis=0)]
+            if idx.size:
+                i = idx[turn[idx].argmin()]
+                return x[i], y[i], a[i]
+
+    def _person_near_robot(self, pose, now, radius=.95):
+        return any(now-t < LIVE_WINDOW and (x-pose[0])**2+(y-pose[1])**2 < radius**2
+                   for (x, y), t in self.pedestrians.items())
+
+    def _busy_crossing(self, pose, goal, now):
+        # Yield to current scan positions, not the history of a shuttle track.
+        recent = np.asarray([xy for xy, t in self.pedestrians.items() if now-t < LIVE_WINDOW])
+        if not recent.size:
+            return False
+        delta = np.subtract(goal[:2], pose[:2])
+        offset = recent-pose[:2]
+        t = np.clip(offset @ delta/(delta @ delta), 0., 1.)
+        return np.any(np.linalg.norm(offset-t[:, None]*delta, axis=1) < .90)
+
+    @staticmethod
+    def _crossing_waypoint(g, pose, goal, u, v, col, row, areas, safe, esdf, traffic):
+        curb = safe & (traffic >= STOP_CLEARANCE) & (esdf >= .30)
+        if traffic[v, u] <= .95:
+            # Choose the shortest straight exit, not a diagonal toward the view.
+            y, x = np.nonzero(curb & (areas == areas[row, col]))
+            wx, wy = g.world(x, y)
+            d = np.hypot(wx-pose[0], wy-pose[1])
+            near = np.flatnonzero(d <= 1.45)
+            if near.size:
+                clear = sight(~safe, x[near], y[near], u, v)
+                if clear.any():
+                    i = near[clear][d[near[clear]].argmin()]
+                    return wx[i], wy[i], atan2(goal[1]-wy[i], goal[0]-wx[i])
+
+        # Approach on this side, including when Nav2 stopped short of the curb.
+        y, x = np.nonzero(curb & (areas == areas[v, u]) & (traffic <= .95))
+        if x.size:
+            i = ((x-col)**2+(y-row)**2).argmin()
+            wx, wy = g.world(x[i], y[i])
+            if np.hypot(wx-pose[0], wy-pose[1]) > .12:
+                return wx, wy, atan2(goal[1]-wy, goal[0]-wx)
+
+    def _detour(self, g, u, v, col, row, safe, esdf, traffic):
+        """Find a visible intermediate goal around a lane, leaving control to Nav2."""
+        # Cast short rays to candidate stops, with clearance for goal tolerance.
+        angle = np.linspace(-np.pi, np.pi, 96, endpoint=False)
+        r = np.arange(1, 2.6/g.res)[:, None]
+        x = np.clip(np.rint(u+r*np.cos(angle)).astype(int), 0, g.shape[1]-1)
+        y = np.clip(np.rint(v+r*np.sin(angle)).astype(int), 0, g.shape[0]-1)
+        lane_free = safe & (traffic >= .50)
+        visible = np.logical_and.accumulate(lane_free[y, x], axis=0)
+        stops = visible & (r*g.res >= .45) & (traffic[y, x] >= STOP_CLEARANCE) & (esdf[y, x] >= .28)
+        x, y = x[stops], y[stops]
+        if not x.size:
+            return None
+        # Expand through free space from the far side until we reach a visible stop.
+        wave = np.zeros(g.shape, np.uint8)
+        wave[row, col] = 1
+        mask = lane_free.astype(np.uint8)
+        for _ in range(sum(g.shape)):
+            cv2.dilate(wave, K3, dst=wave)
+            wave &= mask
+            if wave[v, u]:  # No visible stop shortens the remaining route.
+                return None
+            hit = wave[y, x] > 0
+            if hit.any():
+                x, y = x[hit], y[hit]
+                i = np.argmax(esdf[y, x]+np.minimum(traffic[y, x], 1.))
+                wx, wy = g.world(x[i], y[i])
+                tx, ty = g.world(col, row)
+                return wx, wy, atan2(ty-wy, tx-wx)
+
+    def plan_next_target(self, grid, g, pose, seen, now, departure=None, yield_gaze=False):
+        start = perf_counter()
+        esdf, safe = reachability(grid, g, pose, self.clearance)
+        free = (grid >= 0) & (grid < 50)
+        unknown = grid < 0
+        band = cv2.distanceTransform((~safe).astype(np.uint8), cv2.DIST_L2, 5)*g.res <= .35
+        accessible = band & free & (esdf >= .05-1e-6)
+        ratio = np.count_nonzero(accessible & (seen > 0))/max(1, np.count_nonzero(accessible))
+        known = 1-np.count_nonzero(unknown)/grid.size
+        fronts = components(free & (cv2.dilate(unknown.astype(np.uint8), K3) > 0), self.min_frontier)
+        gaps = components(band & ~unknown & (seen == 0), self.min_uncovered)
+
+        def result(kind, target=None):
+            return Plan(kind, target, known, ratio, len(fronts), len(gaps), (perf_counter()-start)*1000)
+
+        rx, ry = g.cells(*pose[:2])
+        u, v = round(rx), round(ry)
+        # A single live detection matters even before a track has formed.
+        if self._person_near_robot(pose, now):
+            return result('WAIT')
+        traffic = self.traffic(g, now)
+        if (self.gaze_enabled and not yield_gaze and g.inside(u, v) and esdf[v, u] >= .21
+                and (traffic is None or traffic[v, u] >= STOP_CLEARANCE)):
+            target = self._gaze(grid, g, pose, seen, now)
+            if target:
+                return result('GAZE', target)
+
+        rows, cols = np.nonzero(safe)
+        x, y = g.world(cols, rows)
+        travel = np.hypot(x-pose[0], y-pose[1])
+        # A standoff must also leave room for the goal tolerance and skid
+        # during alignment. Narrow aisles are still usable in transit.
+        valid = (travel >= .36) & (esdf[rows, cols] >= .32)
+        self.deferred = [entry for entry in self.deferred if entry[2] > now]
+        for bx, by, until in self.failures + self.deferred:
+            if until > now:
+                valid &= (x-bx)**2+(y-by)**2 >= .45**2
+        for bx, by in self.visits:
+            valid &= (x-bx)**2+(y-by)**2 >= .55**2
+        if traffic is not None:
+            valid &= traffic[rows, cols] >= STOP_CLEARANCE
+        if departure is not None:
+            # Leave obliquely, outside the initial forward blind cone. Require
+            # measured free floor along the observable part of the approach.
+            heading = np.arctan2(y-pose[1], x-pose[0])
+            valid &= (travel >= .8) & (travel <= 1.65) & (seen[rows, cols] > 0)
+            valid &= abs(np.cos(heading-departure)) < cos(radians(63))
+            ids = np.flatnonzero(valid)
+            if ids.size:
+                t = np.linspace(.69, travel[ids], 18)/travel[ids]
+                r = np.rint(ry+t*(rows[ids]-ry)).astype(int)
+                c = np.rint(rx+t*(cols[ids]-rx)).astype(int)
+                valid[ids] &= (seen[r, c] > 0).all(axis=0) & safe[r, c].all(axis=0)
+        if traffic is not None and departure is not None:
+            ids = np.flatnonzero(valid)
+            valid[:] = False
+            if ids.size:
+                t = np.linspace(.1, 1., 28)[:, None]
+                r = np.rint(ry+t*(rows[ids]-ry)).astype(int)
+                c = np.rint(rx+t*(cols[ids]-rx)).astype(int)
+                valid[ids] = (esdf[r, c] >= .21).all(axis=0)
+                clear = valid[ids] & (traffic[r, c] >= .46).all(axis=0)
+                if clear.any():
+                    valid[ids] = clear
+        cols, rows = cols[valid], rows[valid]
+        merit = (1+.5*esdf[rows, cols])/(travel[valid]+.6)
+        crossing = np.zeros(cols.size, bool)
+        if traffic is not None:
+            # Prefer this side, but keep physically connected viewpoints eligible.
+            _, areas = cv2.connectedComponents((safe & (traffic >= .46)).astype(np.uint8))
+            if g.inside(u, v):
+                crossing = areas[rows, cols] != areas[v, u]
+
+        blocked = grid >= 50
+        # Exhaust reachable views on this side before committing to a crossing.
+        tasks = [('FRONTIER', fronts, .65, 1.8)]
+        if ratio < self.threshold:
+            tasks.append(('COVERAGE', gaps, 1., 2.2))
+        for cross in (False, True):
+            if cross and not crossing.any():
+                break
+            for kind, clusters, near, far in tasks:
+                choice = self._view(kind, clusters, near, far, crossing == cross,
+                                    g, rows, cols, merit, esdf, blocked)
+                if choice is None:
+                    continue
+                chosen, goal = choice
+                if traffic is None or not g.inside(u, v):
+                    return result(kind, goal)
+                col, row = cols[chosen], rows[chosen]
+                if cross and (traffic[v, u] > .95 or np.hypot(goal[0]-pose[0], goal[1]-pose[1]) > 1.55):
+                    goal = self._crossing_waypoint(g, pose, goal, u, v, col, row, areas, safe, esdf, traffic)
+                    if goal is None:
+                        return result('WAIT')
+                    kind = 'TRANSIT'
+                direct = sight(traffic < .46, np.array([col]), np.array([row]), u, v)[0]
+                if not direct and not cross and departure is None:
+                    via = self._detour(g, u, v, col, row, safe, esdf, traffic)
+                    if via:
+                        if self._busy_crossing(pose, via, now):
+                            return result('WAIT')
+                        return result('TRANSIT', via)
+                if (direct and not cross) or not (yield_gaze or self._busy_crossing(pose, goal, now)):
+                    return result(kind, goal)
+                # While yielding, reobserve ambiguous returns from a new angle
+                # on this side. Only the sensor fusion pipeline may clear them.
+                uncertain = components(blocked & (traffic < .30), 2)
+                local = np.flatnonzero(~crossing)
+                if uncertain.size and local.size and departure is None:
+                    local = local[np.argsort(-merit[local])[:256]]
+                    visible = sight(~safe | (traffic < .46), cols[local], rows[local], u, v)
+                    recheck = self._view('RECHECK', uncertain, .85, 2.4, visible, g,
+                                         rows[local], cols[local], merit[local], esdf, blocked)
+                    if recheck:
+                        return result('RECHECK', recheck[1])
+                return result('WAIT')
+        return result('WAIT' if self.deferred else 'DONE')
+
+    @staticmethod
+    def _view(kind, clusters, near, far, eligible, g, rows, cols, merit, esdf, blocked):
+        best, choice = 0., None
+        for cx, cy, size in clusters:
+            d2 = ((cols-cx)**2+(rows-cy)**2)*g.res**2
+            idx = np.flatnonzero(eligible & (d2 >= near**2) & (d2 <= far**2))
+            if not idx.size:
+                continue
+            gain = size**.7
+            if merit[idx].max()*gain <= best:
+                continue
+            if kind == 'FRONTIER':
+                clear = esdf[rows[idx], cols[idx]]
+                top = idx[clear == clear.max()]
+                i = top[merit[top].argmax()]
+            else:
+                # Test the highest scoring rays first in bounded batches.
+                idx = idx[np.argsort(-merit[idx])]
+                for batch in np.array_split(idx, (len(idx)+127)//128):
+                    visible = sight(blocked, cols[batch], rows[batch], cx, cy, skip=1)
+                    if visible.any():
+                        i = batch[visible.argmax()]
+                        break
+                else:
+                    continue
+            if merit[i]*gain > best:
+                best = merit[i]*gain
+                wx, wy = g.world(cols[i], rows[i])
+                tx, ty = g.world(cx, cy)
+                choice = i, (wx, wy, atan2(ty-wy, tx-wx))
+        return choice

@@ -104,3 +104,20 @@ TEST(Fusion, RemapsCellCentersAndKeepsMaximumOnCollision) {
   auto finer = remapPasses({3, 2}, 2, .5, {4, 2}, .25, {});
   EXPECT_EQ(finer, (std::vector<int>{0, 0, 0, 0, 0, 3, 0, 2}));
 }
+
+TEST(Fusion, ThinReturnsRequireDistinctViewsAndRejectBroadSurfaces) {
+  EXPECT_TRUE(thinReturn({4, 4, 2, 4, 4}, 2));
+  EXPECT_TRUE(thinReturn({4, 2, 2, 4, 4}, 2));
+  EXPECT_FALSE(thinReturn({4, 2, 2, 2, 2}, 2));
+  EXPECT_FALSE(thinReturn({NAN, 2, 2, 4, 4}, 2));
+  Parallax evidence;
+  for (int i = 1; i <= 6; ++i)
+    evidence.observe(i, {});
+  EXPECT_FALSE(evidence.confirmed());
+  evidence.observe(7, {.25, 0, 0});
+  EXPECT_TRUE(evidence.confirmed());
+  Parallax noise;
+  for (int i = 0; i < 8; ++i)
+    noise.observe(1, {.2*i, 0, 0});
+  EXPECT_FALSE(noise.confirmed());
+}
