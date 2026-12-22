@@ -20,7 +20,8 @@ def start(context):
 
     tier = arg('tier')
     pitch = float(arg('camera_pitch_deg'))
-    # Inline just this instance so sensor pose, optical TF and projection share the pitch.
+    error = float(arg('camera_pitch_error_deg'))
+    # Only the physical bracket moves. The estimator still sees nominal TF.
     world = ET.parse(SIM / 'worlds' / f'{tier}.sdf')
     lab = world.find('world')
     include = lab.find('include')
@@ -28,7 +29,7 @@ def start(context):
     robot.insert(0, include.find('pose'))
     pose = robot.find(".//sensor[@name='astra_pro']/pose")
     values = pose.text.split()
-    values[4] = str(radians(pitch))
+    values[4] = str(radians(pitch + error))
     pose.text = ' '.join(values)
     lab.remove(include)
     lab.append(robot)
@@ -42,10 +43,16 @@ def start(context):
         dropout = .03 if tier == 'tier4_extreme_lab' else 0.
     params = ['use_sim_time:=true', 'metadata:='+str(SIM / 'worlds' / f'{tier}.meta.json'),
               'seed:='+arg('seed'), f'camera_pitch_deg:={pitch}',
-              'skid_noise:='+str(float(arg('skid_noise'))), 'scan_sigma:='+str(float(arg('scan_sigma'))),
+              f'camera_pitch_error_deg:={error}', 'skid_noise:='+str(float(arg('skid_noise'))),
+              'scan_sigma:='+str(float(arg('scan_sigma'))),
               'dropout:='+str(float(dropout))]
     # D3D12 saturates Ogre1 rays. llvmpipe stalls on the tilted RGB-D frustum.
-    render_env = {'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'softpipe' if pitch else 'llvmpipe'}
+    render_env = {'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'softpipe' if pitch + error else 'llvmpipe'}
+
+    def stop_world(event, context):
+        if not context.is_shutdown:
+            return [Shutdown(reason=f'{event.process_name} exited')]
+
     return [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
             function=lambda context: Path(tmp.name).unlink(missing_ok=True))])),
@@ -54,9 +61,9 @@ def start(context):
         Node(package='robot_localization', executable='ekf_node', name='ekf_filter_node',
              parameters=[str(SIM / 'config/ekf_sim.yaml')], remappings=[('odometry/filtered', '/odom_combined')]),
         ExecuteProcess(cmd=['python3', str(SIM / 'scripts/sim_sensor_adapter.py'), '--ros-args',
-                            *[v for p in params for v in ('-p', p)]], on_exit=Shutdown()),
+                            *[v for p in params for v in ('-p', p)]], on_exit=stop_world),
         ExecuteProcess(cmd=cmd + [tmp.name], additional_env=render_env,
-                       on_exit=Shutdown()),
+                       on_exit=stop_world),
     ]
 
 
@@ -67,6 +74,7 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('seed', default_value='0'),
         DeclareLaunchArgument('camera_pitch_deg', default_value='0.0'),
+        DeclareLaunchArgument('camera_pitch_error_deg', default_value='0.0'),
         DeclareLaunchArgument('skid_noise', default_value='1.0'),
         DeclareLaunchArgument('scan_sigma', default_value='0.01'),
         DeclareLaunchArgument('dropout', default_value='auto', description='LiDAR dropout probability, auto selects 3% in tier 4 and zero elsewhere'),

@@ -87,6 +87,7 @@ class Adapter(Node):
         self.dropout = param('dropout', 0.)
         self.skid = param('skid_noise', 1.)
         self.pitch = radians(param('camera_pitch_deg', 0.))
+        self.physical_pitch = self.pitch + radians(param('camera_pitch_error_deg', 0.))
         self.bias = 0.
         self.last_odom = None
         self.k = None
@@ -155,6 +156,10 @@ class Adapter(Node):
         msg.header.frame_id = 'laser'
         ranges = np.frombuffer(msg.ranges, np.float32)
         angle = msg.angle_min + np.arange(ranges.size)*msg.angle_increment
+        # Ogre1 softpipe occasionally emits isolated near-clip sentinel values.
+        # Report these as missing beams before noise, preserving contiguous near hits.
+        clipped = (ranges == msg.range_min) & (np.roll(ranges, 1) > msg.range_min+.025)
+        ranges[clipped & (np.roll(ranges, -1) > msg.range_min+.025)] = np.inf
         ranges += self.lidar_rng.normal(0, self.sigma, ranges.size)
         if self.dropout:
             ranges[self.lidar_rng.random(ranges.size) < self.dropout] = np.inf
@@ -191,7 +196,7 @@ class Adapter(Node):
                 dx, dy = a.x-p.x, a.y-p.y
                 x = dx*cos(yaw) + dy*sin(yaw) - CAMERA[0]
                 y = dy*cos(yaw) - dx*sin(yaw) - CAMERA[1]
-                box = project_person(x, y, BASE_Z+CAMERA[2]+p.z-a.z, self.pitch, self.k, depth)
+                box = project_person(x, y, BASE_Z+CAMERA[2]+p.z-a.z, self.physical_pitch, self.k, depth)
                 if box:
                     boxes.append(box)
         payload = dict(stamp=seconds(msg.header.stamp), frame_id=DEPTH_FRAME,
@@ -221,11 +226,11 @@ class Adapter(Node):
 
 
 if __name__ == '__main__':
-    from rclpy.signals import SignalHandlerOptions
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    from rclpy.executors import ExternalShutdownException
+    rclpy.init()
     try:
         rclpy.spin(Adapter())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         rclpy.try_shutdown()
