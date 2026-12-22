@@ -1,0 +1,30 @@
+collision_monitor:
+  ros__parameters:
+    use_sim_time: false
+    cmd_vel_in_topic: /cmd_vel_mux
+    cmd_vel_out_topic: /cmd_vel
+    base_frame_id: base_footprint
+    odom_frame_id: odom_combined
+    transform_tolerance: 0.3
+    source_timeout: 0.5
+    polygons: [StopZone, SlowdownZone]
+    StopZone:
+      type: polygon
+      points: [0.225, 0.145, 0.225, -0.145, -0.165, -0.145, -0.165, 0.145]
+      action_type: stop
+      max_points: 2
+    SlowdownZone:
+      type: polygon
+      points: [0.42, 0.22, 0.42, -0.22, -0.17, -0.22, -0.17, 0.22]
+      action_type: slowdown
+      max_points: 2
+      slowdown_ratio: 0.45
+    observation_sources: [scan, depth]
+    scan:
+      type: scan
+      topic: /scan
+    depth:
+      type: pointcloud
+      topic: /fusion/obstacle_points
+      min_height: 0.038
+      max_height: 0.60

@@ -1,0 +1,8 @@
+fastapi>=0.100
+uvicorn>=0.23
+numpy>=1.23
+opencv-python-headless>=4.7
+websockets>=10.4
+pytest>=7,<8
+pytest-timeout>=2.2
+httpx>=0.24

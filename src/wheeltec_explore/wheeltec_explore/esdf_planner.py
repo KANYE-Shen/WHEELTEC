@@ -308,6 +308,10 @@ class Planner:
         start = perf_counter()
         esdf, safe = reachability(grid, g, pose, self.clearance)
         free = (grid >= 0) & (grid < 50)
+        # Do not let a tight doorway (< 2*clearance, passable by 0.237 m wide mini_4wd)
+        # pinch the robot into a tiny pocket and falsely report 100% map coverage.
+        if self.clearance > .16 and np.count_nonzero(safe) < .75*np.count_nonzero(free & (esdf >= .16)):
+            esdf, safe = reachability(grid, g, pose, .16)
         unknown = grid < 0
         band = cv2.distanceTransform((~safe).astype(np.uint8), cv2.DIST_L2, 5)*g.res <= .35
         accessible = band & free & (esdf >= .05-1e-6)
@@ -371,11 +375,25 @@ class Planner:
         cols, rows = cols[valid], rows[valid]
         merit = (1+.5*esdf[rows, cols])/(travel[valid]+.6)
         crossing = np.zeros(cols.size, bool)
+        my_area = 0
         if traffic is not None:
             # Prefer this side, but keep physically connected viewpoints eligible.
-            _, areas = cv2.connectedComponents((safe & (traffic >= .46)).astype(np.uint8))
-            if g.inside(u, v):
-                crossing = areas[rows, cols] != areas[v, u]
+            # Snap to the nearest corridor-safe cell when robot sits inside clearance
+            # so background label 0 never falsely flags the whole map as cross-lane.
+            corridor_safe = safe & (traffic >= .46)
+            _, areas = cv2.connectedComponents(corridor_safe.astype(np.uint8))
+            au, av = u, v
+            if not g.inside(au, av) or not corridor_safe[av, au]:
+                cr, cc = np.nonzero(corridor_safe)
+                if cr.size:
+                    cd2 = (cc-rx)**2 + (cr-ry)**2
+                    if cd2.min() <= (.55/g.res)**2:
+                        ci = cd2.argmin()
+                        au, av = int(cc[ci]), int(cr[ci])
+            if g.inside(au, av):
+                my_area = int(areas[av, au])
+                if my_area > 0:
+                    crossing = areas[rows, cols] != my_area
 
         blocked = grid >= 50
         # Exhaust reachable views on this side before committing to a crossing.
@@ -394,11 +412,11 @@ class Planner:
                 if traffic is None or not g.inside(u, v):
                     return result(kind, goal)
                 col, row = cols[chosen], rows[chosen]
-                if cross and (traffic[v, u] > .95 or np.hypot(goal[0]-pose[0], goal[1]-pose[1]) > 1.55):
-                    goal = self._crossing_waypoint(g, pose, goal, u, v, col, row, areas, safe, esdf, traffic)
-                    if goal is None:
-                        return result('WAIT')
-                    kind = 'TRANSIT'
+                if cross and my_area > 0 and (traffic[av, au] > .95 or np.hypot(goal[0]-pose[0], goal[1]-pose[1]) > 1.55):
+                    staged = self._crossing_waypoint(g, pose, goal, au, av, col, row, areas, safe, esdf, traffic)
+                    if staged is not None:
+                        goal = staged
+                        kind = 'TRANSIT'
                 direct = sight(traffic < .46, np.array([col]), np.array([row]), u, v)[0]
                 if not direct and not cross and departure is None:
                     via = self._detour(g, u, v, col, row, safe, esdf, traffic)

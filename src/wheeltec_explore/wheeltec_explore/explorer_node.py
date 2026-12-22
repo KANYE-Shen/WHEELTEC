@@ -189,7 +189,7 @@ class Explorer(Node):
     def store(self):
         if not self.saving:
             req = SaveMap.Request(map_topic='/map', map_url=self.prefix, image_format='pgm',
-                                  map_mode='trinary', free_thresh=.25, occupied_thresh=.65)
+                                  map_mode='trinary', free_thresh=.19, occupied_thresh=.65)
             graph = SerializePoseGraph.Request(filename=self.prefix)
             self.saving = self.saver.call_async(req), self.graph.call_async(graph)
             self.save_time = self.now()

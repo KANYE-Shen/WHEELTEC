@@ -6,15 +6,9 @@ log/
 *.db3
 *.mcap
 
-# Local console dependencies, build output and secrets
-console/frontend/node_modules/
-console/frontend/dist/
-console/frontend/test-results/
-console/frontend/playwright-report/
+# Local web dependencies and build output
+web/frontend/node_modules/
+web/frontend/dist/
 .venv/
 .env
 *.token
-
-# Reproducible local replay exports; original ROS evidence and receipts stay indexed
-/setup/verification/2026-10-29-browser-replays/historical-reference/replay.html
-/setup/verification/2026-10-29-browser-replays/latest-failure/replay.html

@@ -122,13 +122,15 @@ class Trial(Node):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-        try:
-            os.killpg(proc.pid, 0)
-        except ProcessLookupError:
-            if proc.returncode == 0 or (clean and proc.returncode == 1):
-                print('  launch group empty', flush=True)
-                return
-            raise RuntimeError(f'launch exited {proc.returncode}') from None
+        for _ in range(25):
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                if proc.returncode == 0 or (clean and proc.returncode == 1):
+                    print('  launch group empty', flush=True)
+                    return
+                raise RuntimeError(f'launch exited {proc.returncode}') from None
+            time.sleep(.1)
         os.killpg(proc.pid, signal.SIGKILL)
         raise RuntimeError('launch left a live process group')
 

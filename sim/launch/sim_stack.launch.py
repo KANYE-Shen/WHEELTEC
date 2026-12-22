@@ -19,8 +19,11 @@ def generate_launch_description():
     defaults = dict(tier='tier1_thin_legs', gui='false', seed='0', camera_pitch_deg='0.0',
                     camera_pitch_error_deg='0.0', skid_noise='1.0', dropout='auto')
     args = [DeclareLaunchArgument(k, default_value=v) for k, v in defaults.items()]
+    args.append(DeclareLaunchArgument('mode', default_value='mapping', choices=['mapping', 'localization']))
+    args.append(DeclareLaunchArgument('map_file', default_value=''))
     args.append(DeclareLaunchArgument('unmasked_baseline', default_value='false'))
     args.append(DeclareLaunchArgument('explore', default_value='false'))
+    args.append(DeclareLaunchArgument('explore_autostart', default_value='true'))
     args.append(DeclareLaunchArgument('map_save_prefix', default_value='/tmp/wheeltec_stage1'))
     args.append(DeclareLaunchArgument('explore_timeout_s', default_value='170.0'))
     world = IncludeLaunchDescription(PythonLaunchDescriptionSource(str(HERE / 'sim_world.launch.py')),
@@ -29,10 +32,18 @@ def generate_launch_description():
 
 
 def stack(context):
-    explore = IfCondition(LaunchConfiguration('explore')).evaluate(context)
+    localize = LaunchConfiguration('mode').perform(context) == 'localization'
+    prefix = LaunchConfiguration('map_file').perform(context)
+    if localize and not prefix:
+        raise ValueError('localization requires map_file:=<saved map prefix>')
+    filters = ['DynamicMaskNode', 'AstraObstacleFilterNode']
+    if not localize:
+        filters.append('PoseGraphMapFuserNode')
+    explore = not localize and IfCondition(LaunchConfiguration('explore')).evaluate(context)
     explorer = Node(package='wheeltec_explore', executable='explorer_node', name='explorer_node',
                     condition=IfCondition(LaunchConfiguration('explore')),
-                    parameters=[str(CFG / 'explore_v2.yaml'), {'use_sim_time': True, 'autostart': True,
+                    parameters=[str(CFG / 'explore_v2.yaml'), {'use_sim_time': True,
+                                'autostart': IfCondition(LaunchConfiguration('explore_autostart')).evaluate(context),
                                 'explore_timeout_s': LaunchConfiguration('explore_timeout_s'),
                                 'map_save_prefix': LaunchConfiguration('map_save_prefix')}])
     perception = ComposableNodeContainer(
@@ -43,11 +54,15 @@ def stack(context):
                            parameters=[{'use_sim_time': True, **(
                                {'confirm_thin_returns': explore}
                                if cls == 'PoseGraphMapFuserNode' else {})}], extra_arguments=IPC)
-            for cls in ('DynamicMaskNode', 'AstraObstacleFilterNode', 'PoseGraphMapFuserNode')])
+            for cls in filters])
     remaps = [('/map', '/map_slam'),
               ('/slam_toolbox/serialize_map', '/slam_toolbox/serialize_pose_graph')]
     slam = Node(package='wheeltec_slam', executable='motion_gated_slam',
                 parameters=[str(CFG / 'slam_v2.yaml')], remappings=remaps)
+    if localize:
+        slam = Node(package='slam_toolbox', executable='localization_slam_toolbox_node',
+                    parameters=[str(CFG / 'slam_localize_v2.yaml'), {'map_file_name': prefix}],
+                    remappings=[('/map', '/map_slam_loc')])
     # Independent control on the same scan stream. Never broadcast a second map TF.
     baseline = Node(package='wheeltec_slam', executable='motion_gated_slam', namespace='baseline',
                     condition=IfCondition(LaunchConfiguration('unmasked_baseline')),
@@ -64,8 +79,16 @@ def stack(context):
     transient = {'behavior_server', 'bt_navigator', 'map_saver_server'}
     if explore:
         configs.append(str(CFG / 'explore_v2.yaml'))
+    overrides = {}
+    if localize:
+        configs.append(str(CFG / 'nav2_localize_v2.yaml'))
+        servers.insert(0, ('map_server', 'nav2_map_server', 'nav2_map_server::MapServer'))
+        transient.add('map_server')
+        overrides['map_server'] = [{'use_sim_time': True, 'yaml_filename': prefix+'.yaml'}]
+        # Replan + polite wait/clear yield without blind reverse or spin recoveries.
+        overrides['bt_navigator'] = [{'default_nav_to_pose_bt_xml': str(CFG / 'nav2_bt_stage2.xml')}]
     components = [ComposableNode(
-        name=name, package=package, plugin=plugin, parameters=configs,
+        name=name, package=package, plugin=plugin, parameters=configs + overrides.get(name, []),
         # These Humble components create transient-local endpoints.
         extra_arguments=[] if name in transient else IPC,
         remappings=[('cmd_vel', '/cmd_vel_nav')] if name in ('controller_server', 'behavior_server') else [])
@@ -84,4 +107,4 @@ def stack(context):
                parameters=[str(CFG / 'twist_mux.yaml')], remappings=[('cmd_vel_out', '/cmd_vel_mux')])
     monitor = Node(package='nav2_collision_monitor', executable='collision_monitor',
                    name='collision_monitor', parameters=[str(CFG / 'collision_monitor.yaml')])
-    return [perception, slam, baseline, mux, monitor, nav, explorer]
+    return [perception, slam, mux, monitor, nav] if localize else [perception, slam, baseline, mux, monitor, nav, explorer]

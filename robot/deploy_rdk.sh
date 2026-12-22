@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+# One-click RDK X5 setup & read-only preflight check.
+# Usage:
+#   bash robot/deploy_rdk.sh --check-only       # Read-only hardware & dependency audit
+#   bash robot/deploy_rdk.sh                    # Install deps + build C++/Python packages
+#   bash robot/deploy_rdk.sh --install-service  # Also enable auto-start web UI on boot
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROBOT_WS="${ROBOT_WS:-$HOME/wheeltec_v2_ws}"
+CHECK_ONLY=false
+INSTALL_SERVICE=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --check-only) CHECK_ONLY=true ;;
+    --install-service) INSTALL_SERVICE=true ;;
+    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+echo "=== 1. Hardware & Device Check ==="
+for dev in /dev/wheeltec_controller /dev/wheeltec_lidar /dev/astra_pro /dev/astrauvc; do
+  if [ -e "$dev" ]; then
+    echo "  [OK]   $dev -> $(readlink -f "$dev")"
+  else
+    echo "  [WARN] $dev not found"
+  fi
+done
+if command -v lsusb >/dev/null 2>&1; then
+  BUS1_COUNT=$(lsusb | grep -c "Bus 001" || true)
+  echo "  [INFO] USB Bus 001 device count: $BUS1_COUNT (Astra configured for 320x240@15Hz MJPEG to fit USB 2.0)"
+fi
+echo "  [INFO] Rootfs free space: $(df -h / | awk 'NR==2{print $4}')"
+
+if [ "$CHECK_ONLY" = true ]; then
+  echo "=== Check-only mode complete (no changes made) ==="
+  exit 0
+fi
+
+echo "=== 2. Installing ROS 2 & Web Dependencies ==="
+sudo apt-get update -y
+sudo apt-get install -y \
+  ros-humble-twist-mux \
+  ros-humble-spatio-temporal-voxel-layer \
+  python3-pip python3-uvicorn python3-websockets python3-starlette
+python3 -m pip install --user -r "$REPO_DIR/web/backend/requirements.txt"
+
+echo "=== 3. Building WHEELTEC v2 Workspace ($ROBOT_WS) ==="
+mkdir -p "$ROBOT_WS" "$HOME/maps"
+source /opt/ros/humble/setup.bash
+[ -f /opt/tros/humble/setup.bash ] && source /opt/tros/humble/setup.bash
+[ -f "$HOME/wheeltec_ros2/install/setup.bash" ] && source "$HOME/wheeltec_ros2/install/setup.bash"
+cd "$ROBOT_WS"
+colcon build --base-paths "$REPO_DIR/src" --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
+
+chmod +x "$REPO_DIR/robot/run_robot_ui.sh" \
+         "$REPO_DIR/robot/scripts/stack_runner.sh" \
+         "$REPO_DIR/robot/scripts/bpu_person_bridge.py"
+
+if [ ! -f "$REPO_DIR/web/frontend/dist/index.html" ]; then
+  echo "  [WARN] web/frontend/dist/index.html missing — run 'npm install && npm run build' in web/frontend first."
+fi
+
+if [ "$INSTALL_SERVICE" = true ]; then
+  echo "=== 4. Installing systemd auto-start service (wheeltec-web.service) ==="
+  sed "s|/home/wheeltec/WHEELTEC|$REPO_DIR|g" "$REPO_DIR/robot/systemd/wheeltec-web.service" \
+    | sudo tee /etc/systemd/system/wheeltec-web.service >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now wheeltec-web.service
+  echo "  [OK] wheeltec-web.service enabled & started! Open http://$(hostname -I | awk '{print $1}'):8080"
+else
+  echo "=== Done! Start console anytime via: bash $REPO_DIR/robot/run_robot_ui.sh ==="
+fi

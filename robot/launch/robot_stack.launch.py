@@ -1,0 +1,161 @@
+"""RDK X5 real-robot bringup: hardware, BPU person mask, fusion, SLAM, Nav2, safety."""
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.launch_description_sources import AnyLaunchDescriptionSource, PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import ComposableNodeContainer, Node
+from launch_ros.descriptions import ComposableNode
+
+HERE = Path(__file__).resolve().parent
+ROBOT = HERE.parent
+CFG = ROBOT / 'config'
+SCRIPTS = ROBOT / 'scripts'
+NAV = str(CFG / 'nav2_rdk.yaml')
+IPC = [{'use_intra_process_comms': True}]
+TROS_BODY_LAUNCH = Path('/opt/tros/humble/share/mono2d_body_detection/launch/mono2d_body_detection_without_camera.launch.py')
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('mode', default_value='mapping', choices=['mapping', 'localization']),
+        DeclareLaunchArgument('map_file', default_value='/home/wheeltec/maps/lab_map'),
+        DeclareLaunchArgument('enable_hardware', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('enable_bpu', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('explore_autostart', default_value='false', choices=['true', 'false']),
+        OpaqueFunction(function=stack),
+    ])
+
+
+def stack(context):
+    localize = LaunchConfiguration('mode').perform(context) == 'localization'
+    prefix = LaunchConfiguration('map_file').perform(context)
+    if localize and not prefix:
+        raise ValueError('localization requires map_file:=<saved map prefix>')
+    hw = IfCondition(LaunchConfiguration('enable_hardware')).evaluate(context)
+    bpu = IfCondition(LaunchConfiguration('enable_bpu')).evaluate(context)
+    explore_autostart = IfCondition(LaunchConfiguration('explore_autostart')).evaluate(context)
+
+    actions = []
+    if hw:
+        wheeltec_share = Path(get_package_share_directory('turn_on_wheeltec_robot')) / 'launch'
+        for name in ('base_serial.launch.py', 'robot_mode_description.launch.py', 'wheeltec_lidar.launch.py'):
+            actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(wheeltec_share / name))))
+        actions.append(Node(
+            package='robot_localization', executable='ekf_node', name='ekf_filter_node',
+            parameters=[str(CFG / 'ekf_rdk.yaml')],
+            remappings=[('odometry/filtered', '/odom_combined')],
+        ))
+        astra_share = Path(get_package_share_directory('astra_camera')) / 'launch'
+        actions.append(IncludeLaunchDescription(
+            AnyLaunchDescriptionSource(str(astra_share / 'astra_pro.launch.xml')),
+            launch_arguments={
+                'depth_width': '320', 'depth_height': '240', 'depth_fps': '15',
+                'color_width': '640', 'color_height': '480', 'color_fps': '15',
+                'uvc_camera_format': 'mjpeg', 'uvc_product_id': '0x0501',
+                'enable_ir': 'false', 'enable_point_cloud': 'false',
+            }.items(),
+        ))
+
+    if bpu:
+        if TROS_BODY_LAUNCH.is_file():
+            actions.append(IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(str(TROS_BODY_LAUNCH)),
+                launch_arguments={'image_topic': '/camera/color/image_raw'}.items(),
+            ))
+        actions.append(ExecuteProcess(cmd=['python3', str(SCRIPTS / 'bpu_person_bridge.py')], output='screen'))
+
+    filters = ['DynamicMaskNode', 'AstraObstacleFilterNode']
+    if not localize:
+        filters.append('PoseGraphMapFuserNode')
+    perception = ComposableNodeContainer(
+        name='perception_container', namespace='', package='rclcpp_components',
+        executable='component_container_mt', output='screen',
+        composable_node_descriptions=[
+            ComposableNode(
+                package='wheeltec_fusion', plugin='wheeltec_fusion::' + cls,
+                parameters=[{'use_sim_time': False, **(
+                    {'confirm_thin_returns': True} if cls == 'PoseGraphMapFuserNode' else {})}],
+                extra_arguments=IPC,
+            )
+            for cls in filters
+        ],
+    )
+
+    if localize:
+        slam = Node(
+            package='slam_toolbox', executable='localization_slam_toolbox_node',
+            parameters=[str(CFG / 'slam_localize_rdk.yaml'), {'map_file_name': prefix}],
+            remappings=[('/map', '/map_slam_loc')],
+        )
+    else:
+        slam = Node(
+            package='wheeltec_slam', executable='motion_gated_slam',
+            parameters=[str(CFG / 'slam_rdk.yaml')],
+            remappings=[('/map', '/map_slam'),
+                        ('/slam_toolbox/serialize_map', '/slam_toolbox/serialize_pose_graph')],
+        )
+
+    servers = [
+        ('controller_server', 'nav2_controller', 'nav2_controller::ControllerServer'),
+        ('planner_server', 'nav2_planner', 'nav2_planner::PlannerServer'),
+        ('behavior_server', 'nav2_behaviors', 'behavior_server::BehaviorServer'),
+        ('bt_navigator', 'nav2_bt_navigator', 'nav2_bt_navigator::BtNavigator'),
+        ('map_saver_server', 'nav2_map_server', 'nav2_map_server::MapSaver'),
+    ]
+    configs = [NAV]
+    transient = {'behavior_server', 'bt_navigator', 'map_saver_server'}
+    overrides = {}
+    if localize:
+        configs.append(str(CFG / 'nav2_localize_rdk.yaml'))
+        servers.insert(0, ('map_server', 'nav2_map_server', 'nav2_map_server::MapServer'))
+        transient.add('map_server')
+        overrides['map_server'] = [{'use_sim_time': False, 'yaml_filename': prefix + '.yaml'}]
+        overrides['bt_navigator'] = [{'default_nav_to_pose_bt_xml': str(CFG / 'nav2_bt_stage2.xml')}]
+    else:
+        configs.append(str(CFG / 'explore_rdk.yaml'))
+
+    components = [
+        ComposableNode(
+            name=name, package=package, plugin=plugin,
+            parameters=configs + overrides.get(name, []),
+            extra_arguments=[] if name in transient else IPC,
+            remappings=[('cmd_vel', '/cmd_vel_nav')] if name in ('controller_server', 'behavior_server') else [],
+        )
+        for name, package, plugin in servers
+    ]
+    components.append(ComposableNode(
+        package='nav2_lifecycle_manager', plugin='nav2_lifecycle_manager::LifecycleManager',
+        name='lifecycle_manager_nav2', extra_arguments=IPC,
+        parameters=[{'use_sim_time': False, 'autostart': True,
+                     'node_names': ['collision_monitor'] + [s[0] for s in servers]}],
+    ))
+    nav = ComposableNodeContainer(
+        name='nav2_container', namespace='', package='rclcpp_components',
+        executable='component_container_isolated', output='screen',
+        arguments=['--ros-args'] + [arg for cfg in configs for arg in ('--params-file', cfg)],
+        composable_node_descriptions=components,
+    )
+    mux = Node(
+        package='twist_mux', executable='twist_mux', name='twist_mux',
+        parameters=[str(CFG / 'twist_mux_rdk.yaml')],
+        remappings=[('cmd_vel_out', '/cmd_vel_mux')],
+    )
+    monitor = Node(
+        package='nav2_collision_monitor', executable='collision_monitor', name='collision_monitor',
+        parameters=[str(CFG / 'collision_monitor_rdk.yaml')],
+    )
+    actions.extend([perception, slam, mux, monitor, nav])
+    if not localize:
+        actions.append(Node(
+            package='wheeltec_explore', executable='explorer_node', name='explorer_node',
+            parameters=[str(CFG / 'explore_rdk.yaml'), {
+                'use_sim_time': False,
+                'autostart': explore_autostart,
+                'map_save_prefix': prefix,
+            }],
+        ))
+    return actions

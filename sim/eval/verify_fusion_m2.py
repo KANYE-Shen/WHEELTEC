@@ -265,10 +265,12 @@ class Trial(Node):
             except subprocess.TimeoutExpired:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 self.proc.wait()
-        try:
-            os.killpg(self.proc.pid, 0)
-        except ProcessLookupError:
-            return
+        for _ in range(25):
+            try:
+                os.killpg(self.proc.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.1)
         os.killpg(self.proc.pid, signal.SIGKILL)
         raise RuntimeError('launch left a live process group')
 

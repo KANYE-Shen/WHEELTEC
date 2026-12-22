@@ -1,0 +1,19 @@
+[Unit]
+Description=WHEELTEC v2 Autonomous Mapping, Navigation & Web Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wheeltec
+WorkingDirectory=/home/wheeltec/WHEELTEC
+Environment=MAP_DIR=/home/wheeltec/maps
+Environment=PORT=8080
+ExecStart=/bin/bash /home/wheeltec/WHEELTEC/robot/run_robot_ui.sh
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

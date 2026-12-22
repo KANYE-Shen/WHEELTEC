@@ -100,11 +100,11 @@ controller_server:
     FollowPath:
       plugin: nav2_rotation_shim_controller::RotationShimController
       primary_controller: nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController
-      desired_linear_vel: 0.22
+      desired_linear_vel: 0.38
       lookahead_dist: 0.35
       rotate_to_heading_min_angle: 0.55
-      rotate_to_heading_angular_vel: 0.40
-      max_angular_accel: 0.9
+      rotate_to_heading_angular_vel: 1.0
+      max_angular_accel: 3.5
       allow_reversing: false
       use_collision_detection: true
       use_cost_regulated_linear_velocity_scaling: true

@@ -312,3 +312,25 @@ def test_detour_requires_pedestrian_clearance_at_lane_and_stop():
     assert p._detour(G, 100, 100, 130, 100, safe, esdf, traffic) is None
     traffic[:, 105] = .50
     assert p._detour(G, 100, 100, 130, 100, safe, esdf, traffic) is not None
+
+
+def test_robot_inside_obstacle_clearance_does_not_deadlock_on_traffic_areas():
+    grid = np.zeros(G.shape, np.int8)
+    grid[100, 97] = 100  # 0.15 m from POSE: robot cell is inside 0.22 m clearance -> safe[v,u] == False
+    grid[:, 160:] = -1
+    seen = np.ones_like(grid, np.uint8)
+    p = Planner(gaze_enabled=False)
+    p.traffic = lambda g, now: np.broadcast_to(abs(np.arange(200)-130)*.05, g.shape)
+    plan = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert plan.kind in ('TRANSIT', 'FRONTIER') and plan.target is not None
+
+
+def test_narrow_doorway_does_not_pinch_alcove_into_false_done():
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, 115] = 100
+    grid[97:104, 115] = 0  # 0.35 m doorway (esdf = 0.20 m at center, < 0.22 m but > 0.16 m)
+    seen = np.zeros_like(grid, np.uint8)
+    seen[:, :115] = 1  # Alcove on the robot's side is 100% seen; main hall on right is unseen
+    p = Planner(gaze_enabled=False)
+    plan = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert plan.kind == 'COVERAGE' and plan.astra_coverage_ratio < .75

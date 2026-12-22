@@ -1,0 +1,53 @@
+explorer_node:
+  ros__parameters:
+    use_sim_time: false
+    autostart: false
+    auto_save: true
+    return_to_start: false
+    map_save_prefix: /home/wheeltec/maps/lab_map
+    safe_clearance_m: 0.22
+    min_frontier_cells: 4
+    min_uncovered_cells: 12
+    target_astra_coverage: 0.95
+    gaze_enabled: true
+    gaze_cooldown_s: 60.0
+    gaze_min_range_m: 0.75
+    gaze_max_range_m: 2.40
+    explore_timeout_s: 300.0
+    goal_timeout_s: 30.0
+    no_progress_timeout_s: 12.0
+    map_saver_service: /map_saver_server/save_map
+    serialize_service: /slam_toolbox/serialize_pose_graph
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: false
+      footprint_padding: 0.06
+      trinary_costmap: false
+      lethal_cost_threshold: 100
+      inflation_layer:
+        inflation_radius: 0.36
+      static_layer:
+        map_topic: /explore/navigation_map
+
+controller_server:
+  ros__parameters:
+    use_sim_time: false
+    FollowPath:
+      rotate_to_heading_angular_vel: 1.20
+      max_angular_accel: 3.5
+      desired_linear_vel: 0.45
+      lookahead_dist: 0.25
+      min_approach_linear_velocity: 0.12
+      approach_velocity_scaling_dist: 0.36
+
+planner_server:
+  ros__parameters:
+    use_sim_time: false
+    GridBased:
+      plugin: nav2_smac_planner/SmacPlanner2D
+      allow_unknown: false
+      tolerance: 0.10
+      cost_travel_multiplier: 4.0
+      smooth_path: false

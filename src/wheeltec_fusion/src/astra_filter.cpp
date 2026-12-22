@@ -154,7 +154,7 @@ public:
       : Node("astra_filter", options) {
     auto qos = rclcpp::SensorDataQoS();
     live = create_publisher<Cloud>("/fusion/obstacle_points", 10);
-    stat = create_publisher<Cloud>("/fusion/static_points", qos);
+    stat = create_publisher<Cloud>("/fusion/static_points", 10);
     floor = create_publisher<LaserScan>("/fusion/floor_ranges", qos);
     tilt = create_publisher<Scalar>("/fusion/ground_pitch_deg", 10);
     camera = create_subscription<CameraInfo>("/camera/depth/camera_info", qos,
