@@ -1,0 +1,17 @@
+# All four worlds share the Gazebo world name lab. Only the EKF owns ROS /tf.
+- {topic_name: /clock, ros_type_name: rosgraph_msgs/msg/Clock, gz_type_name: ignition.msgs.Clock, direction: GZ_TO_ROS}
+- {topic_name: /cmd_vel, ros_type_name: geometry_msgs/msg/Twist, gz_type_name: ignition.msgs.Twist, direction: ROS_TO_GZ}
+- {topic_name: /sim/scan_raw, ros_type_name: sensor_msgs/msg/LaserScan, gz_type_name: ignition.msgs.LaserScan, direction: GZ_TO_ROS}
+- {topic_name: /sim/odom_raw, ros_type_name: nav_msgs/msg/Odometry, gz_type_name: ignition.msgs.Odometry, direction: GZ_TO_ROS}
+- {topic_name: /sim/imu_raw, ros_type_name: sensor_msgs/msg/Imu, gz_type_name: ignition.msgs.IMU, direction: GZ_TO_ROS}
+- {topic_name: /sim/camera/image, ros_type_name: sensor_msgs/msg/Image, gz_type_name: ignition.msgs.Image, direction: GZ_TO_ROS}
+- {topic_name: /sim/camera/depth_image, ros_type_name: sensor_msgs/msg/Image, gz_type_name: ignition.msgs.Image, direction: GZ_TO_ROS}
+- {topic_name: /sim/camera/camera_info, ros_type_name: sensor_msgs/msg/CameraInfo, gz_type_name: ignition.msgs.CameraInfo, direction: GZ_TO_ROS}
+- ros_topic_name: /simulation/dynamic_poses
+  gz_topic_name: /world/lab/dynamic_pose/info
+  ros_type_name: tf2_msgs/msg/TFMessage
+  gz_type_name: ignition.msgs.Pose_V
+  direction: GZ_TO_ROS
+- {topic_name: /sim/human_actor_1/velocity, ros_type_name: geometry_msgs/msg/Twist, gz_type_name: ignition.msgs.Twist, direction: ROS_TO_GZ}
+- {topic_name: /sim/human_actor_2/velocity, ros_type_name: geometry_msgs/msg/Twist, gz_type_name: ignition.msgs.Twist, direction: ROS_TO_GZ}
+- {topic_name: /sim/human_actor_3/velocity, ros_type_name: geometry_msgs/msg/Twist, gz_type_name: ignition.msgs.Twist, direction: ROS_TO_GZ}

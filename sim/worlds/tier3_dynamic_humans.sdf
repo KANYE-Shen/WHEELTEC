@@ -1,0 +1,1643 @@
+<sdf version="1.8">
+  <world name="lab">
+    <plugin filename="ignition-gazebo-physics-system" name="ignition::gazebo::systems::Physics" />
+    <plugin filename="ignition-gazebo-user-commands-system" name="ignition::gazebo::systems::UserCommands" />
+    <plugin filename="ignition-gazebo-scene-broadcaster-system" name="ignition::gazebo::systems::SceneBroadcaster" />
+    <plugin filename="ignition-gazebo-sensors-system" name="ignition::gazebo::systems::Sensors">
+      <render_engine>ogre</render_engine>
+    </plugin>
+    <plugin filename="ignition-gazebo-imu-system" name="ignition::gazebo::systems::Imu" />
+    <physics name="lab_physics" type="ignored">
+      <max_step_size>0.002</max_step_size>
+      <real_time_factor>1</real_time_factor>
+    </physics>
+    <light name="sun" type="directional">
+      <cast_shadows>false</cast_shadows>
+      <direction>-0.4 0.2 -1</direction>
+      <diffuse>.8 .8 .8 1</diffuse>
+    </light>
+    <model name="lab_fixtures">
+      <static>true</static>
+      <link name="fixtures">
+        <collision name="floor_collision">
+          <pose>0 0 -0.05 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 6 0.1</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="floor_visual">
+          <pose>0 0 -0.05 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 6 0.1</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.47 .51 .53 1</ambient>
+            <diffuse>.47 .51 .53 1</diffuse>
+          </material>
+        </visual>
+        <collision name="wall_0_collision">
+          <pose>-3.05 0 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.1 6 2.5</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="wall_0_visual">
+          <pose>-3.05 0 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.1 6 2.5</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.78 .81 .82 1</ambient>
+            <diffuse>.78 .81 .82 1</diffuse>
+          </material>
+        </visual>
+        <collision name="wall_1_collision">
+          <pose>0 -3.05 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 0.1 2.5</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="wall_1_visual">
+          <pose>0 -3.05 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 0.1 2.5</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.78 .81 .82 1</ambient>
+            <diffuse>.78 .81 .82 1</diffuse>
+          </material>
+        </visual>
+        <collision name="wall_2_collision">
+          <pose>3.05 0 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.1 6 2.5</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="wall_2_visual">
+          <pose>3.05 0 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.1 6 2.5</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.78 .81 .82 1</ambient>
+            <diffuse>.78 .81 .82 1</diffuse>
+          </material>
+        </visual>
+        <collision name="wall_3_collision">
+          <pose>0 3.05 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 0.1 2.5</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="wall_3_visual">
+          <pose>0 3.05 1.25 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>6 0.1 2.5</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.78 .81 .82 1</ambient>
+            <diffuse>.78 .81 .82 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_0_leg_0_collision">
+          <pose>-0.39 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_0_leg_0_visual">
+          <pose>-0.39 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_0_leg_1_collision">
+          <pose>-0.39 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_0_leg_1_visual">
+          <pose>-0.39 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_0_leg_2_collision">
+          <pose>-0.01 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_0_leg_2_visual">
+          <pose>-0.01 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_0_leg_3_collision">
+          <pose>-0.01 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_0_leg_3_visual">
+          <pose>-0.01 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_0_collision">
+          <pose>-0.2 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_0_visual">
+          <pose>-0.2 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_1_leg_0_collision">
+          <pose>-1.45 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_1_leg_0_visual">
+          <pose>-1.45 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_1_leg_1_collision">
+          <pose>-1.45 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_1_leg_1_visual">
+          <pose>-1.45 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_1_leg_2_collision">
+          <pose>-1.07 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_1_leg_2_visual">
+          <pose>-1.07 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_1_leg_3_collision">
+          <pose>-1.07 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_1_leg_3_visual">
+          <pose>-1.07 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_1_collision">
+          <pose>-1.26 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_1_visual">
+          <pose>-1.26 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_2_leg_0_collision">
+          <pose>-2.51 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_2_leg_0_visual">
+          <pose>-2.51 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_2_leg_1_collision">
+          <pose>-2.51 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_2_leg_1_visual">
+          <pose>-2.51 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_2_leg_2_collision">
+          <pose>-2.13 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_2_leg_2_visual">
+          <pose>-2.13 -2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_2_leg_3_collision">
+          <pose>-2.13 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_2_leg_3_visual">
+          <pose>-2.13 -2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_2_collision">
+          <pose>-2.32 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_2_visual">
+          <pose>-2.32 -2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_0_leg_0_collision">
+          <pose>0.545 -2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_0_leg_0_visual">
+          <pose>0.545 -2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_0_leg_1_collision">
+          <pose>0.545 -2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_0_leg_1_visual">
+          <pose>0.545 -2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_0_leg_2_collision">
+          <pose>1.705 -2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_0_leg_2_visual">
+          <pose>1.705 -2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_0_leg_3_collision">
+          <pose>1.705 -2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_0_leg_3_visual">
+          <pose>1.705 -2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_0_collision">
+          <pose>1.125 -2.53 0.72 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>1.22 0.7 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="table_0_visual">
+          <pose>1.125 -2.53 0.72 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>1.22 0.7 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.72 .48 .26 1</ambient>
+            <diffuse>.72 .48 .26 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_3_leg_0_collision">
+          <pose>-0.39 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_3_leg_0_visual">
+          <pose>-0.39 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_3_leg_1_collision">
+          <pose>-0.39 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_3_leg_1_visual">
+          <pose>-0.39 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_3_leg_2_collision">
+          <pose>-0.01 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_3_leg_2_visual">
+          <pose>-0.01 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_3_leg_3_collision">
+          <pose>-0.01 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_3_leg_3_visual">
+          <pose>-0.01 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_3_collision">
+          <pose>-0.2 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_3_visual">
+          <pose>-0.2 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_4_leg_0_collision">
+          <pose>-1.45 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_4_leg_0_visual">
+          <pose>-1.45 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_4_leg_1_collision">
+          <pose>-1.45 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_4_leg_1_visual">
+          <pose>-1.45 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_4_leg_2_collision">
+          <pose>-1.07 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_4_leg_2_visual">
+          <pose>-1.07 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_4_leg_3_collision">
+          <pose>-1.07 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_4_leg_3_visual">
+          <pose>-1.07 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_4_collision">
+          <pose>-1.26 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_4_visual">
+          <pose>-1.26 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_5_leg_0_collision">
+          <pose>-2.51 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_5_leg_0_visual">
+          <pose>-2.51 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_5_leg_1_collision">
+          <pose>-2.51 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_5_leg_1_visual">
+          <pose>-2.51 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_5_leg_2_collision">
+          <pose>-2.13 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_5_leg_2_visual">
+          <pose>-2.13 2.34 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_5_leg_3_collision">
+          <pose>-2.13 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="chair_5_leg_3_visual">
+          <pose>-2.13 2.72 0.225 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.015</radius>
+              <length>0.45</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="chair_5_collision">
+          <pose>-2.32 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="chair_5_visual">
+          <pose>-2.32 2.53 0.45 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.42 0.42 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.12 .4 .49 1</ambient>
+            <diffuse>.12 .4 .49 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_1_leg_0_collision">
+          <pose>0.545 2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_1_leg_0_visual">
+          <pose>0.545 2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_1_leg_1_collision">
+          <pose>0.545 2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_1_leg_1_visual">
+          <pose>0.545 2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_1_leg_2_collision">
+          <pose>1.705 2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_1_leg_2_visual">
+          <pose>1.705 2.21 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_1_leg_3_collision">
+          <pose>1.705 2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="table_1_leg_3_visual">
+          <pose>1.705 2.85 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.02</radius>
+              <length>0.72</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="table_1_collision">
+          <pose>1.125 2.53 0.72 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>1.22 0.7 0.04</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="table_1_visual">
+          <pose>1.125 2.53 0.72 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>1.22 0.7 0.04</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.72 .48 .26 1</ambient>
+            <diffuse>.72 .48 .26 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_0_leg_0_collision">
+          <pose>2.5 -1.8 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_0_leg_0_visual">
+          <pose>2.5 -1.8 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_0_leg_1_collision">
+          <pose>2.35 -2.055 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_0_leg_1_visual">
+          <pose>2.35 -2.055 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_0_leg_2_collision">
+          <pose>2.65 -2.055 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_0_leg_2_visual">
+          <pose>2.65 -2.055 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_0_collision">
+          <pose>2.5 -1.97 1.1 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.19</radius>
+              <length>0.08</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_0_visual">
+          <pose>2.5 -1.97 1.1 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.19</radius>
+              <length>0.08</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.24 .27 .32 1</ambient>
+            <diffuse>.24 .27 .32 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_1_leg_0_collision">
+          <pose>2.48 2.03 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_1_leg_0_visual">
+          <pose>2.48 2.03 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_1_leg_1_collision">
+          <pose>2.33 1.775 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_1_leg_1_visual">
+          <pose>2.33 1.775 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_1_leg_2_collision">
+          <pose>2.63 1.775 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_1_leg_2_visual">
+          <pose>2.63 1.775 0.55 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.012</radius>
+              <length>1.1</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.15 .19 .24 1</ambient>
+            <diffuse>.15 .19 .24 1</diffuse>
+          </material>
+        </visual>
+        <collision name="tripod_1_collision">
+          <pose>2.48 1.86 1.1 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.19</radius>
+              <length>0.08</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="tripod_1_visual">
+          <pose>2.48 1.86 1.1 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.19</radius>
+              <length>0.08</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.24 .27 .32 1</ambient>
+            <diffuse>.24 .27 .32 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_0_collision">
+          <pose>-0.22 0 0.065 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.34 0.13</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_0_visual">
+          <pose>-0.22 0 0.065 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.3 0.34 0.13</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.88 .42 .08 1</ambient>
+            <diffuse>.88 .42 .08 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_1_collision">
+          <pose>0.35 -0.78 0.045 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.28 0.2 0.09</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_1_visual">
+          <pose>0.35 -0.78 0.045 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.28 0.2 0.09</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.35 .26 .47 1</ambient>
+            <diffuse>.35 .26 .47 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_2_collision">
+          <pose>0.56 0.48 0.055 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.32 0.19 0.11</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_2_visual">
+          <pose>0.56 0.48 0.055 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.32 0.19 0.11</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.21 .45 .32 1</ambient>
+            <diffuse>.21 .45 .32 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_3_collision">
+          <pose>-1.52 0.12 0.04 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.16 0.12 0.08</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_3_visual">
+          <pose>-1.52 0.12 0.04 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.16 0.12 0.08</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.88 .42 .08 1</ambient>
+            <diffuse>.88 .42 .08 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_4_collision">
+          <pose>-2.5 -0.68 0.06 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.29 0.18 0.12</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_4_visual">
+          <pose>-2.5 -0.68 0.06 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.29 0.18 0.12</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.35 .26 .47 1</ambient>
+            <diffuse>.35 .26 .47 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_5_collision">
+          <pose>-1.73 -1.53 0.03 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.32 0.22 0.06</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_5_visual">
+          <pose>-1.73 -1.53 0.03 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.32 0.22 0.06</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.21 .45 .32 1</ambient>
+            <diffuse>.21 .45 .32 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_6_collision">
+          <pose>0.45 -1.74 0.05 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.41 0.22 0.1</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_6_visual">
+          <pose>0.45 -1.74 0.05 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.41 0.22 0.1</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.88 .42 .08 1</ambient>
+            <diffuse>.88 .42 .08 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_7_collision">
+          <pose>2.39 -0.89 0.04 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.21 0.25 0.08</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_7_visual">
+          <pose>2.39 -0.89 0.04 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.21 0.25 0.08</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.35 .26 .47 1</ambient>
+            <diffuse>.35 .26 .47 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_8_collision">
+          <pose>2.41 0.58 0.06 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.22 0.3 0.12</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_8_visual">
+          <pose>2.41 0.58 0.06 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.22 0.3 0.12</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.21 .45 .32 1</ambient>
+            <diffuse>.21 .45 .32 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_9_collision">
+          <pose>-2.4 1.73 0.045 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.29 0.25 0.09</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_9_visual">
+          <pose>-2.4 1.73 0.045 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.29 0.25 0.09</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.88 .42 .08 1</ambient>
+            <diffuse>.88 .42 .08 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_10_collision">
+          <pose>-1.34 1.77 0.035 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.22 0.17 0.07</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_10_visual">
+          <pose>-1.34 1.77 0.035 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.22 0.17 0.07</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.35 .26 .47 1</ambient>
+            <diffuse>.35 .26 .47 1</diffuse>
+          </material>
+        </visual>
+        <collision name="case_11_collision">
+          <pose>0.24 1.71 0.055 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.34 0.26 0.11</size>
+            </box>
+          </geometry>
+        </collision>
+        <visual name="case_11_visual">
+          <pose>0.24 1.71 0.055 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>0.34 0.26 0.11</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>.21 .45 .32 1</ambient>
+            <diffuse>.21 .45 .32 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+    <model name="human_actor_1">
+      <pose>-0.83 -1.45 0 0 0 0</pose>
+      <link name="walker_1">
+        <gravity>false</gravity>
+        <inertial>
+          <mass>70</mass>
+        </inertial>
+        <collision name="legs_collision">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="legs_visual">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.14 .19 .26 1</ambient>
+            <diffuse>.14 .19 .26 1</diffuse>
+          </material>
+        </visual>
+        <collision name="torso_collision">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="torso_visual">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.72 .23 .18 1</ambient>
+            <diffuse>.72 .23 .18 1</diffuse>
+          </material>
+        </visual>
+        <collision name="head_collision">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="head_visual">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.77 .53 .37 1</ambient>
+            <diffuse>.77 .53 .37 1</diffuse>
+          </material>
+        </visual>
+      </link>
+      <plugin filename="ignition-gazebo-velocity-control-system" name="ignition::gazebo::systems::VelocityControl">
+        <topic>/sim/human_actor_1/velocity</topic>
+      </plugin>
+    </model>
+    <model name="human_actor_2">
+      <pose>-2.55 1.06 0 0 0 0</pose>
+      <link name="walker_2">
+        <gravity>false</gravity>
+        <inertial>
+          <mass>70</mass>
+        </inertial>
+        <collision name="legs_collision">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="legs_visual">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.14 .19 .26 1</ambient>
+            <diffuse>.14 .19 .26 1</diffuse>
+          </material>
+        </visual>
+        <collision name="torso_collision">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="torso_visual">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.72 .23 .18 1</ambient>
+            <diffuse>.72 .23 .18 1</diffuse>
+          </material>
+        </visual>
+        <collision name="head_collision">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="head_visual">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.77 .53 .37 1</ambient>
+            <diffuse>.77 .53 .37 1</diffuse>
+          </material>
+        </visual>
+      </link>
+      <plugin filename="ignition-gazebo-velocity-control-system" name="ignition::gazebo::systems::VelocityControl">
+        <topic>/sim/human_actor_2/velocity</topic>
+      </plugin>
+    </model>
+    <model name="human_actor_3">
+      <pose>1.6 1.6 0 0 0 0</pose>
+      <link name="walker_3">
+        <gravity>false</gravity>
+        <inertial>
+          <mass>70</mass>
+        </inertial>
+        <collision name="legs_collision">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="legs_visual">
+          <pose>0 0 0.36 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.2</radius>
+              <length>0.7</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.14 .19 .26 1</ambient>
+            <diffuse>.14 .19 .26 1</diffuse>
+          </material>
+        </visual>
+        <collision name="torso_collision">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="torso_visual">
+          <pose>0 0 1.09 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.24</radius>
+              <length>0.76</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.72 .23 .18 1</ambient>
+            <diffuse>.72 .23 .18 1</diffuse>
+          </material>
+        </visual>
+        <collision name="head_collision">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+        </collision>
+        <visual name="head_visual">
+          <pose>0 0 1.585 0 0 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.115</radius>
+              <length>0.23</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>.77 .53 .37 1</ambient>
+            <diffuse>.77 .53 .37 1</diffuse>
+          </material>
+        </visual>
+      </link>
+      <plugin filename="ignition-gazebo-velocity-control-system" name="ignition::gazebo::systems::VelocityControl">
+        <topic>/sim/human_actor_3/velocity</topic>
+      </plugin>
+    </model>
+    <include>
+      <uri>model://mini_4wd_sim</uri>
+      <pose>-2 0 0 0 0 0</pose>
+    </include>
+  </world>
+</sdf>

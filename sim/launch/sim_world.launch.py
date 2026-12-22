@@ -1,0 +1,74 @@
+"""ros2 launch sim/launch/sim_world.launch.py tier:=tier4_extreme_lab camera_pitch_deg:=1.5"""
+from math import radians
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from xml.etree import ElementTree as ET
+
+from launch import LaunchDescription
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, OpaqueFunction,
+                            RegisterEventHandler, Shutdown)
+from launch.event_handlers import OnShutdown
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+SIM = Path(__file__).resolve().parents[1]
+
+
+def start(context):
+    def arg(key):
+        return LaunchConfiguration(key).perform(context)
+
+    tier = arg('tier')
+    pitch = float(arg('camera_pitch_deg'))
+    # Inline just this instance so sensor pose, optical TF and projection share the pitch.
+    world = ET.parse(SIM / 'worlds' / f'{tier}.sdf')
+    lab = world.find('world')
+    include = lab.find('include')
+    robot = ET.parse(SIM / 'models/mini_4wd_sim/model.sdf').find('model')
+    robot.insert(0, include.find('pose'))
+    pose = robot.find(".//sensor[@name='astra_pro']/pose")
+    values = pose.text.split()
+    values[4] = str(radians(pitch))
+    pose.text = ' '.join(values)
+    lab.remove(include)
+    lab.append(robot)
+    with NamedTemporaryFile(suffix='.sdf', delete=False) as tmp:
+        world.write(tmp)
+    cmd = ['ign', 'gazebo', '-r', '-v', '3', '--render-engine', 'ogre']
+    if arg('gui').lower() == 'false':
+        cmd.append('-s')
+    dropout = arg('dropout')
+    if dropout == 'auto':
+        dropout = .03 if tier == 'tier4_extreme_lab' else 0.
+    params = ['use_sim_time:=true', 'metadata:='+str(SIM / 'worlds' / f'{tier}.meta.json'),
+              'seed:='+arg('seed'), f'camera_pitch_deg:={pitch}',
+              'skid_noise:='+str(float(arg('skid_noise'))), 'scan_sigma:='+str(float(arg('scan_sigma'))),
+              'dropout:='+str(float(dropout))]
+    # D3D12 saturates Ogre1 rays. llvmpipe stalls on the tilted RGB-D frustum.
+    render_env = {'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'softpipe' if pitch else 'llvmpipe'}
+    return [
+        RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
+            function=lambda context: Path(tmp.name).unlink(missing_ok=True))])),
+        Node(package='ros_gz_bridge', executable='parameter_bridge',
+             parameters=[{'config_file': str(SIM / 'config/bridge.yaml')}]),
+        Node(package='robot_localization', executable='ekf_node', name='ekf_filter_node',
+             parameters=[str(SIM / 'config/ekf_sim.yaml')], remappings=[('odometry/filtered', '/odom_combined')]),
+        ExecuteProcess(cmd=['python3', str(SIM / 'scripts/sim_sensor_adapter.py'), '--ros-args',
+                            *[v for p in params for v in ('-p', p)]], on_exit=Shutdown()),
+        ExecuteProcess(cmd=cmd + [tmp.name], additional_env=render_env,
+                       on_exit=Shutdown()),
+    ]
+
+
+def generate_launch_description():
+    tiers = sorted(p.stem for p in (SIM / 'worlds').glob('tier*.sdf'))
+    return LaunchDescription([
+        DeclareLaunchArgument('tier', default_value=tiers[0], choices=tiers),
+        DeclareLaunchArgument('gui', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('seed', default_value='0'),
+        DeclareLaunchArgument('camera_pitch_deg', default_value='0.0'),
+        DeclareLaunchArgument('skid_noise', default_value='1.0'),
+        DeclareLaunchArgument('scan_sigma', default_value='0.01'),
+        DeclareLaunchArgument('dropout', default_value='auto', description='LiDAR dropout probability, auto selects 3% in tier 4 and zero elsewhere'),
+        OpaqueFunction(function=start),
+    ])
