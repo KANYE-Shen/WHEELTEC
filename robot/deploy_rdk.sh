@@ -101,8 +101,8 @@ if [ "$INSTALL_SERVICE" = true ]; then
   sudo systemctl enable --now wheeltec-web.service
   echo "  [OK] wheeltec-web.service enabled & started! Open http://$(hostname -I | awk '{print $1}'):8080"
 elif [ "$INSTALL_USER_AUTOSTART" = true ]; then
-  echo "=== 4. Installing zero-sudo user autostart (crontab @reboot + XFCE autostart) ==="
-  mkdir -p "$HOME/.config/autostart" "$HOME/maps"
+  echo "=== 4. Installing zero-sudo user autostart (XFCE desktop + systemd --user) ==="
+  mkdir -p "$HOME/.config/autostart" "$HOME/.config/systemd/user" "$HOME/maps"
   cat > "$HOME/.config/autostart/wheeltec-web.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -112,7 +112,9 @@ Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
 EOF
-  (crontab -l 2>/dev/null | grep -v "run_robot_ui.sh" || true; echo "@reboot sleep 8 && pgrep -f 'web/backend/bridge.py' >/dev/null || /bin/bash '$REPO_DIR/robot/run_robot_ui.sh' > '$HOME/maps/web_ui.log' 2>&1") | crontab -
+  if command -v crontab >/dev/null 2>&1; then
+    (crontab -l 2>/dev/null | grep -v "run_robot_ui.sh" || true; echo "@reboot sleep 8 && pgrep -f 'web/backend/bridge.py' >/dev/null || /bin/bash '$REPO_DIR/robot/run_robot_ui.sh' > '$HOME/maps/web_ui.log' 2>&1") | crontab - || true
+  fi
   nohup /bin/bash "$REPO_DIR/robot/run_robot_ui.sh" > "$HOME/maps/web_ui.log" 2>&1 &
   sleep 3
   echo "  [OK] User autostart enabled & web console started! Open http://$(hostname -I | awk '{print $1}'):8080"
