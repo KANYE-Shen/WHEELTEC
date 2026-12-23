@@ -8,10 +8,16 @@ ROBOT_WS="${ROBOT_WS:-$HOME/wheeltec_v2_ws}"
 
 mkdir -p "$MAP_DIR"
 
-# Ensure no leftover manual vendor launches (including usb_cam_node_exe on /dev/video0) occupy USB 2.0/serial/8080
-pkill -f "turn_on_wheeltec_robot|wheeltec_lidar|wheeltec_camera|usb_cam_node_exe|republish_color_compressed|republish_depth_compressed|lslidar_driver_node|astra_camera_node|web/backend/bridge\.py|robot_stack\.launch\.py|motion_gated_slam|perception_container|nav2_container|collision_monitor|explorer_node|bpu_person_bridge|mono2d_body_detection|hobot_codec|twist_mux_fallback" 2>/dev/null || true
+# Full cold-start self-heal: clear ALL old vendor/stack/bridge processes and stale FastDDS SHM locks
+pkill -f "turn_on_wheeltec_robot|wheeltec_robot_node|wheeltec_lidar|wheeltec_camera|usb_cam_node_exe|robot_state_publisher|joint_state_publisher|static_transform_publisher|ekf_node|republish_color_compressed|republish_depth_compressed|image_transport/republish|lslidar_driver_node|astra_camera_node|web/backend/bridge\.py|robot_stack\.launch\.py|motion_gated_slam|localization_slam_toolbox_node|perception_container|nav2_container|component_container|collision_monitor|explorer_node|bpu_person_bridge|mono2d_body_detection|hobot_codec|twist_mux" 2>/dev/null || true
 sleep 1
 rm -f /dev/shm/fastrtps* /dev/shm/sem.fastrtps* 2>/dev/null || true
+
+if [ -d "$HOME/.ros/log" ]; then
+  ls -1dt "$HOME/.ros/log"/* 2>/dev/null | tail -n +13 | xargs -r rm -rf -- 2>/dev/null || true
+fi
+
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 
 source /opt/ros/humble/setup.bash
 [ -f /opt/tros/humble/setup.bash ] && source /opt/tros/humble/setup.bash
