@@ -33,11 +33,13 @@ def start(context):
     pose.text = ' '.join(values)
     lab.remove(include)
     lab.append(robot)
+    if lab.find('scene') is None:
+        scene = ET.SubElement(lab, 'scene')
+        ET.SubElement(scene, 'shadows').text = 'false'
     with NamedTemporaryFile(suffix='.sdf', delete=False) as tmp:
         world.write(tmp)
-    cmd = ['ign', 'gazebo', '-r', '-v', '3', '--render-engine', 'ogre']
-    if arg('gui').lower() == 'false':
-        cmd.append('-s')
+    srv_cmd = ['ign', 'gazebo', '-r', '-s', '-v', '2', '--render-engine', 'ogre']
+    use_gui = arg('gui').lower() == 'true'
     dropout = arg('dropout')
     if dropout == 'auto':
         dropout = .03 if tier == 'tier4_extreme_lab' else 0.
@@ -46,14 +48,19 @@ def start(context):
               f'camera_pitch_error_deg:={error}', 'skid_noise:='+str(float(arg('skid_noise'))),
               'scan_sigma:='+str(float(arg('scan_sigma'))),
               'dropout:='+str(float(dropout))]
-    # D3D12 saturates Ogre1 rays. llvmpipe stalls on the tilted RGB-D frustum.
-    render_env = {'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'softpipe' if pitch + error else 'llvmpipe'}
+    # Server sensors use software Ogre1 (D3D12 saturates Ogre1 sensor rays);
+    # GUI client (-g) runs in its own process on native Windows D3D12 hardware GPU!
+    render_env = {
+        'LIBGL_ALWAYS_SOFTWARE': '1',
+        'GALLIUM_DRIVER': 'softpipe' if pitch + error else 'llvmpipe',
+        'LP_NUM_THREADS': '16',
+    }
 
     def stop_world(event, context):
         if not context.is_shutdown:
             return [Shutdown(reason=f'{event.process_name} exited')]
 
-    return [
+    actions = [
         RegisterEventHandler(OnShutdown(on_shutdown=[OpaqueFunction(
             function=lambda context: Path(tmp.name).unlink(missing_ok=True))])),
         Node(package='ros_gz_bridge', executable='parameter_bridge',
@@ -62,9 +69,14 @@ def start(context):
              parameters=[str(SIM / 'config/ekf_sim.yaml')], remappings=[('odometry/filtered', '/odom_combined')]),
         ExecuteProcess(cmd=['python3', str(SIM / 'scripts/sim_sensor_adapter.py'), '--ros-args',
                             *[v for p in params for v in ('-p', p)]], on_exit=stop_world),
-        ExecuteProcess(cmd=cmd + [tmp.name], additional_env=render_env,
+        ExecuteProcess(cmd=srv_cmd + [tmp.name], additional_env=render_env,
                        on_exit=stop_world),
     ]
+    if use_gui:
+        actions.append(ExecuteProcess(
+            cmd=['ign', 'gazebo', '-g', '-v', '2', '--render-engine', 'ogre'],
+            additional_env={'MESA_D3D12_DEFAULT_ADAPTER_NAME': 'NVIDIA'}))
+    return actions
 
 
 def generate_launch_description():

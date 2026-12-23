@@ -6,9 +6,8 @@ log/
 *.db3
 *.mcap
 
-# Local web dependencies and build output
+# Local web dependencies (dist/ is tracked so RDK X5 & teammates never need Node.js on robot)
 web/frontend/node_modules/
-web/frontend/dist/
 .venv/
 .env
 *.token

@@ -53,6 +53,7 @@ wsl.exe -d WHEELTEC-Ubuntu-22.04 -u wheeltec -- bash -lc "bash '/mnt/d/虚拟c�
 
 ## 文档索引
 
+- **团队日常开发、首次上车与无 Agent 运维手册**：[docs/DEVELOPER_WORKFLOW.md](docs/DEVELOPER_WORKFLOW.md)
 - 架构与 ROS 2 契约：[ARCHITECTURE.md](ARCHITECTURE.md)
 - 实车 SSH 摸底硬件与资产档案：[docs/robot_inventory.md](docs/robot_inventory.md)
 - Agent 工程守则：[AGENTS.md](AGENTS.md)

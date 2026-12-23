@@ -20,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "=== 1. Hardware & Device Check ==="
+echo "=== 1. Hardware, USB & Active Process Check ==="
 for dev in /dev/wheeltec_controller /dev/wheeltec_lidar /dev/astra_pro /dev/astrauvc; do
   if [ -e "$dev" ]; then
     echo "  [OK]   $dev -> $(readlink -f "$dev")"
@@ -31,6 +31,14 @@ done
 if command -v lsusb >/dev/null 2>&1; then
   BUS1_COUNT=$(lsusb | grep -c "Bus 001" || true)
   echo "  [INFO] USB Bus 001 device count: $BUS1_COUNT (Astra configured for 320x240@15Hz MJPEG to fit USB 2.0)"
+fi
+ACTIVE_ROS=$(pgrep -af "turn_on_wheeltec|lslidar|astra_camera|slam_toolbox|nav2|bridge\.py" | grep -v "deploy_rdk\.sh" || true)
+if [ -n "$ACTIVE_ROS" ]; then
+  echo "  [WARN] Active ROS/driver processes currently occupying hardware:"
+  echo "$ACTIVE_ROS" | sed 's/^/         /'
+  echo "         (Stop old nodes or run 'sudo systemctl stop wheeltec-web' before manual launch)"
+else
+  echo "  [OK]   No conflicting ROS/driver processes occupying serial or USB ports"
 fi
 echo "  [INFO] Rootfs free space: $(df -h / | awk 'NR==2{print $4}')"
 
