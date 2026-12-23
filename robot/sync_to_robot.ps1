@@ -32,7 +32,8 @@ Write-Host "[2/3] Uploading $SizeKB KB single archive to ${RobotHost}:/tmp/wheel
 if ($LASTEXITCODE -ne 0) { throw "scp upload failed" }
 
 Write-Host "[3/3] Extracting into ${RemoteDir} ..."
-& ssh @SshArgs $RobotHost "mkdir -p $RemoteDir && tar -xzf /tmp/wheeltec_v2_sync.tar.gz -C $RemoteDir && rm -f /tmp/wheeltec_v2_sync.tar.gz && chmod +x $RemoteDir/robot/*.sh $RemoteDir/robot/scripts/*.sh $RemoteDir/robot/scripts/*.py"
+$UtcNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss")
+& ssh @SshArgs $RobotHost "mkdir -p $RemoteDir && tar -xmzf /tmp/wheeltec_v2_sync.tar.gz -C $RemoteDir && rm -f /tmp/wheeltec_v2_sync.tar.gz && echo '$UtcNow' > $RemoteDir/.sync_utc_time && chmod +x $RemoteDir/robot/*.sh $RemoteDir/robot/scripts/*.sh $RemoteDir/robot/scripts/*.py"
 if ($LASTEXITCODE -ne 0) { throw "Remote extract failed" }
 
 Remove-Item $Archive -Force -ErrorAction SilentlyContinue

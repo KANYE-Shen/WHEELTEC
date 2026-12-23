@@ -47,6 +47,12 @@ if [ "$CHECK_ONLY" = true ]; then
   exit 0
 fi
 
+if [ "$(date +%Y)" -lt 2025 ] && [ -f "$REPO_DIR/.sync_utc_time" ]; then
+  SYNC_UTC="$(cat "$REPO_DIR/.sync_utc_time")"
+  echo "=== 1b. Syncing Board Clock (RTC was $(date +%Y), setting to $SYNC_UTC UTC) ==="
+  sudo date -u -s "$SYNC_UTC"
+fi
+
 echo "=== 2. Installing ROS 2 & Web Dependencies ==="
 sudo apt-get update -y
 sudo apt-get install -y \
@@ -72,7 +78,10 @@ if [ ! -f "$REPO_DIR/web/frontend/dist/index.html" ]; then
 fi
 
 if [ "$INSTALL_SERVICE" = true ]; then
-  echo "=== 4. Installing systemd auto-start service (wheeltec-web.service) ==="
+  echo "=== 4. Stopping any leftover manual driver processes & enabling wheeltec-web.service ==="
+  sudo systemctl stop wheeltec-web.service 2>/dev/null || true
+  pkill -f "turn_on_wheeltec_robot|wheeltec_lidar|wheeltec_camera|lslidar_driver_node|astra_camera_node" 2>/dev/null || true
+  sleep 1
   sed "s|/home/wheeltec/WHEELTEC|$REPO_DIR|g" "$REPO_DIR/robot/systemd/wheeltec-web.service" \
     | sudo tee /etc/systemd/system/wheeltec-web.service >/dev/null
   sudo systemctl daemon-reload
