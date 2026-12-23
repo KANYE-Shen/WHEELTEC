@@ -111,11 +111,18 @@ def stack(context):
                 if shm_launch.is_file():
                     actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(shm_launch))))
             actions.append(Node(
+                package='image_transport', executable='republish', name='republish_color_compressed',
+                arguments=['raw', 'compressed'],
+                remappings=[('in', '/camera/color/image_raw'),
+                            ('out/compressed', '/camera/color/image_raw/compressed')],
+                parameters=[{'format': 'jpeg', 'jpeg_quality': 75}],
+            ))
+            actions.append(Node(
                 package='hobot_codec', executable='hobot_codec_republish', name='hobot_codec_bpu_nv12',
                 parameters=[{
-                    'channel': 1, 'in_mode': 'ros', 'in_format': 'rgb8',
+                    'channel': 1, 'in_mode': 'ros', 'in_format': 'jpeg',
                     'out_mode': 'shared_mem', 'out_format': 'nv12',
-                    'sub_topic': '/camera/color/image_raw', 'pub_topic': '/hbmem_img',
+                    'sub_topic': '/camera/color/image_raw/compressed', 'pub_topic': '/hbmem_img',
                     'input_framerate': 30, 'output_framerate': 15, 'dump_output': False,
                 }],
                 arguments=['--ros-args', '--log-level', 'error'],
