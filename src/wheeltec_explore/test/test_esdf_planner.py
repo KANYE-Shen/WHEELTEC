@@ -334,3 +334,47 @@ def test_narrow_doorway_does_not_pinch_alcove_into_false_done():
     p = Planner(gaze_enabled=False)
     plan = p.plan_next_target(grid, G, POSE, seen, 1.)
     assert plan.kind == 'COVERAGE' and plan.astra_coverage_ratio < .75
+
+
+def test_relaxed_view_from_tight_corner_is_temporary():
+    grid = np.full(G.shape, 100, np.int8)
+    grid[96:105, 99:130] = 0  # 10 cm from end wall, 25 cm maximum clearance
+    grid[96:105, 130:] = -1
+    seen = np.ones_like(grid, np.uint8)
+    p = Planner(gaze_enabled=False)
+    p.visits = [(.45, 0.)]
+    assert p.plan_next_target(grid, G, POSE, seen, 0.).target is None
+    plan = p.plan_next_target(grid, G, POSE, seen, 1., relax_level=1)
+    assert plan.kind == 'FRONTIER' and .22 <= hypot(*plan.target[:2]) < .36
+    assert p.plan_next_target(grid, G, POSE, seen, 2.).target is None
+    p.pedestrians = {(.5, 0.): 3.}
+    assert p.plan_next_target(grid, G, POSE, seen, 3., relax_level=2).kind == 'WAIT'
+
+
+def test_relaxed_snap_reaches_free_pocket_beyond_normal_radius():
+    grid = np.full(G.shape, -1, np.int8)
+    grid[80:121, 112:145] = 0
+    seen = np.ones_like(grid, np.uint8)
+    p = Planner(gaze_enabled=False)
+    assert p.plan_next_target(grid, G, POSE, seen, 0.).target is None
+    assert p.plan_next_target(grid, G, POSE, seen, 1., relax_level=1).kind == 'FRONTIER'
+
+
+def test_escape_pose_uses_visible_clearance_and_live_scan():
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, :98] = 100
+    grid[:98, :] = 100
+    p = Planner()
+    x, y, a = p.escape_pose(grid, G, POSE)
+    assert .25 <= hypot(x, y) <= .90 and min(x, y) >= .60 - 1e-6
+    assert a == pytest.approx(np.arctan2(y, x))
+    angles = np.linspace(-pi, pi, 540, endpoint=False)
+    p.scan_edges(POSE, np.where(angles > .4, .35, 2.), angles)
+    assert p.escape_pose(grid, G, POSE)[2] < .4
+
+
+def test_escape_pose_does_not_cross_wall_or_select_unknown():
+    grid = np.full(G.shape, -1, np.int8)
+    grid[98:103, 98:120] = 0
+    grid[:, 103] = 100
+    assert Planner().escape_pose(grid, G, POSE) is None

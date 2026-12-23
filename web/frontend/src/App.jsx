@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { OctagonAlert, Camera, CircleStop, Compass, HardDriveDownload, Map, Navigation,
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ShieldCheck, ChevronDown, ChevronUp, Terminal, OctagonAlert, Camera, CircleStop, Compass, HardDriveDownload, Map, Navigation,
   ScanLine, Save, Gamepad2, Wifi, WifiOff, X } from 'lucide-react';
 import MapCanvas from './MapCanvas.jsx';
 import { connectRobot } from './wsClient.js';
@@ -7,12 +7,52 @@ import { connectRobot } from './wsClient.js';
 const directions = { w: '前进 (W)', a: '左转 (A)', s: '后退 (S)', d: '右转 (D)' };
 const metric = n => Number.isFinite(n) ? n.toFixed(2) + ' m' : '—';
 
+const preflightChecks = [
+  ['tf', 'TF 坐标树'], ['lidar', '激光雷达'], ['camera', 'Astra 深度相机'], ['nav2', 'Nav2 导航栈'],
+  ['battery', '动力电池'], ['clock', '系统时钟'], ['disk', '存储空间'], ['dds', 'DDS 热点隔离'],
+];
+
+function Preflight({ telemetry: t, ready, send }) {
+  const [healing, setHealing] = useState(false);
+  const checks = t?.preflight?.checks;
+  const voltage = t?.diagnostics?.battery_v;
+  const battery = Number.isFinite(voltage) && { ok: voltage >= 10.8, detail: voltage.toFixed(1) + 'V' };
+  useEffect(() => {
+    if (!healing) return;
+    const timer = setTimeout(() => setHealing(false), 6000);
+    return () => clearTimeout(timer);
+  }, [healing]);
+  function heal() {
+    send.current({ type: 'self_heal', client_ms: Date.now() });
+    setHealing(true);
+  }
+  return <>
+    <button className="preflight-btn" data-ok={!!t?.preflight?.ok} popovertarget="preflight" title="整备自检">
+      <ShieldCheck size={17}/>{t?.preflight?.ready_label || '自检中…'}<ChevronDown size={14}/>
+    </button>
+    <section className="preflight-panel" id="preflight" popover="auto" aria-label="整备自检">
+      <h2>整备自检</h2>
+      <dl>{preflightChecks.map(([key, label]) => {
+        const check = checks?.[key] ?? (key === 'battery' ? battery : null);
+        return <div key={key} data-ok={check?.ok && !check.warn}>
+          <dt>{label}</dt><dd>{check?.detail || '自检中…'}</dd>
+        </div>;
+      })}</dl>
+      <p>开机已自动隔离 WiFi 组播并清理残留锁；时钟采用无感偏移对齐，严禁建图中途跳变系统时间。</p>
+      <div className="actions"><button className="accent" disabled={!ready || healing} onClick={heal}>
+        {healing ? '正在重整自愈…' : '一键自愈重整（不移动底盘）'}
+      </button></div>
+    </section>
+  </>;
+}
+
 const EXPLORE_STATE_ZH = {
   IDLE: '待命',
   STARTUP_SWEEP: '初始环视',
   EXPLORING: '探索中',
   GAZING: '深度补扫',
   ALIGNING: '对准视角',
+  RECOVERING: '智能脱困中',
   RETURNING: '返航中',
   SAVING: '保存地图中',
   COMPLETED: '建图完成',
@@ -26,6 +66,73 @@ const NAV_STATUS_ZH = {
   CANCELED: '已取消',
   FAILED: '未到达',
 };
+
+const strategies = [
+  '常规探索策略', 'L1 脱困：清图 + 放宽阈值', 'L2 脱困：主动退离拐角', 'L3 激进脱困：大角切出 + 屏蔽死角',
+];
+
+function Situation({ explore, diagnostics: d }) {
+  const level = Math.min(explore.recovery_level || 0, 3);
+  const reason = d?.blocked_reason?.trim();
+  const decision = explore.decision?.trim();
+  const judgment = reason && decision && !decision.includes(reason) ? `${reason}；${decision}` : decision || reason;
+  const speed = (value, unit) => Number.isFinite(value) ? `${value.toFixed(2)} ${unit}` : '—';
+  return <section className="situation" aria-label="实时车况与探索策略">
+    <div className="readings">
+      <span>前净空 <b>{metric(d?.front_clear_m)}</b></span>
+      <span>最近障碍 <b>{metric(d?.min_scan_m)}</b></span>
+      <span title="下发的线速度 / 角速度">车速 <b>{speed(d?.cmd_vx, 'm/s')} / {speed(d?.cmd_wz, 'rad/s')}</b></span>
+      <span>行人 <b>{d?.persons ?? '—'}</b></span>
+    </div>
+    <div className="strategy">
+      <strong data-level={level}>{strategies[level]}</strong>
+      {judgment && <span><b>当前判断：</b>{judgment}</span>}
+    </div>
+  </section>;
+}
+
+function DecisionTerminal({ logs = [], onClear }) {
+  const [open, setOpen] = useState(true);
+  const [alertsOnly, setAlertsOnly] = useState(false);
+  const [follow, setFollow] = useState(true);
+  const list = useRef(null);
+  const entries = alertsOnly ? logs.filter(log => log.level !== 'info' || log.tag === '脱困') : logs;
+  const newest = entries.at(-1)?.id;
+  useLayoutEffect(() => {
+    if (!open || !follow) return;
+    const el = list.current;
+    const scrollToLatest = () => { el.scrollTop = el.scrollHeight; };
+    scrollToLatest();
+    window.addEventListener('resize', scrollToLatest);
+    return () => window.removeEventListener('resize', scrollToLatest);
+  }, [open, follow, alertsOnly, newest]);
+  function trackScroll({ currentTarget: el }) {
+    setFollow(el.scrollHeight - el.clientHeight - el.scrollTop < 5);
+  }
+  return <section className="terminal" aria-label="实时决策与状态监看终端">
+    <div className="terminal-bar">
+      <h2><Terminal size={17}/>实时决策与状况监看 <small>{entries.length} 条</small></h2>
+      {open && <div className="terminal-controls">
+        <div role="group" aria-label="日志筛选">
+          <button aria-pressed={!alertsOnly} onClick={() => { setAlertsOnly(false); setFollow(true); }}>全部</button>
+          <button aria-pressed={alertsOnly} onClick={() => { setAlertsOnly(true); setFollow(true); }}>仅看异常与脱困</button>
+        </div>
+        <button aria-pressed={follow} onClick={() => setFollow(!follow)}>{follow ? '自动滚动' : '回到最新'}</button>
+        <button disabled={!logs.length} onClick={() => { setFollow(true); onClear(); }}>清空</button>
+      </div>}
+      <button className="terminal-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? <><ChevronDown size={16}/>收起</> : <><ChevronUp size={16}/>展开</>}
+      </button>
+    </div>
+    <div hidden={!open} className="terminal-lines" ref={list} onScroll={trackScroll} tabIndex={0}>
+      {!entries.length && <span>{logs.length ? '暂无异常与脱困事件' : '等待小车决策与传感器事件…'}</span>}
+      {entries.map(({ id, time, level, tag, msg }) =>
+        <div className="terminal-line" key={id} data-level={level}>
+          <time>[{time}]</time><b data-tag={tag}>[{tag}]</b><span>{msg}</span>
+        </div>)}
+    </div>
+  </section>;
+}
 
 function Teleop({ send, enabled }) {
   const held = useRef(new Set());
@@ -111,6 +218,9 @@ export default function App() {
     return connection.close;
   }, []);
   useEffect(() => {
+    if (connected) send.current({ type: 'sync_clock', client_ms: Date.now() });
+  }, [connected]);
+  useEffect(() => {
     let live = true;
     async function refresh() {
       try {
@@ -160,6 +270,7 @@ export default function App() {
       <div className="brand"><Compass size={28}/> WHEELTEC <span>mini_4wd 智能控制台</span></div>
       <div className={ready ? 'connected' : ''}>{ready ? <Wifi size={18}/> : <WifiOff size={18}/>}
         {ready ? (mapping ? '阶段一：自主建图模式' : '阶段二：定位导航模式') : '正在连接小车…'}</div>
+      <Preflight telemetry={t} ready={ready} send={send}/>
       <button className="estop" aria-pressed={!!t?.estop} onClick={toggleStop} disabled={!ready}>
         <OctagonAlert size={20}/>{t?.estop ? '解除急停' : '紧急停车'} <kbd>空格键</kbd>
       </button>
@@ -172,6 +283,8 @@ export default function App() {
         <footer><span>X <b>{metric(t?.pose?.[0])}</b></span><span>Y <b>{metric(t?.pose?.[1])}</b></span>
           <span>朝向 <b>{t?.pose ? Math.round(t.pose[2]*180/Math.PI)+'°' : '—'}</b></span>
           <span className="hint">{hintText}</span></footer>
+        <Situation explore={explore} diagnostics={t?.diagnostics}/>
+        <DecisionTerminal logs={t?.logs} onClear={() => command('clear_logs')}/>
       </div>
       <aside>
         <section className={ready && mapping ? 'active' : ''}>

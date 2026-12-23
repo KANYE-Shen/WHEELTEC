@@ -4,6 +4,7 @@ import math
 import os
 import shlex
 import struct
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -16,7 +17,9 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import pytest
-from sensor_msgs.msg import CompressedImage, Image
+from rcl_interfaces.msg import Log
+from sensor_msgs.msg import CompressedImage, Image, LaserScan
+from std_msgs.msg import Float32, String
 from std_srvs.srv import Trigger
 
 from .bridge import Bridge, RosBridge, create_app
@@ -54,6 +57,7 @@ class Harness:
         self.teleop_pub = Mock()
         self.estop_pub = Mock()
         self.goal_handle = None
+        self.tf = Mock()
         self.action = Mock()
         self.action.send_goal_async.return_value = Deferred()
         self.explore_clients = {key: Mock() for key in ('start', 'stop', 'save_map')}
@@ -285,7 +289,6 @@ def test_estop_sends_zero_before_engaging_mux_lock(tmp_path):
 def test_goal_success_publishes_fresh_tf_and_records_completion(tmp_path):
     bridge = app_bridge('localization', tmp_path)
     ros = bridge.ros
-    ros.tf = Mock()
     rotation = SimpleNamespace(x=0., y=0., z=0.5, w=math.sqrt(.75))
     ros.tf.lookup_transform.return_value.transform = SimpleNamespace(
         translation=SimpleNamespace(x=1.25, y=-.75), rotation=rotation)
@@ -338,7 +341,6 @@ signal.pause()
 
     bridge = Bridge(None, 'mapping', tmp_path, stack_cmd=shlex.join([sys.executable, str(runner)]))
     bridge.ros = Harness(bridge)
-    bridge.ros.tf = Mock()
     with TestClient(create_app(bridge, tmp_path)) as client:
         first = wait_ready('lab_map', 'mapping')
         assert client.get('/api/health').json()['can_switch_mode']
@@ -380,6 +382,287 @@ signal.pause()
             assert info['active_map'] is None
             third = wait_ready('lab_map', 'mapping')
             assert second.poll() == 0 and (tmp_path/'lab.stopped').read_text() == 'localization'
-    assert third.poll() == 0
-    with pytest.raises(ProcessLookupError):
-        os.killpg(third.pid, 0)
+        assert client.post('/api/self_heal').json() == {'ok': True}
+        fourth = wait_ready('lab_map', 'mapping')
+        assert third.poll() == 0 and fourth.pid != third.pid
+    assert fourth.poll() == 0
+    for proc in (third, fourth):
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+
+
+def test_logs_deduplicate_and_bound_history(tmp_path):
+    b = Bridge(None, 'mapping', tmp_path)
+    with patch('time.time', side_effect=[100., 102.49, 102.51]):
+        b.add_log('info', '探索', '环视')
+        b.add_log('warn', '探索', '环视')
+        b.add_log('info', '探索', '环视')
+    assert [entry['ts'] for entry in b.logs] == [100., 102.51]
+    assert set(b.logs[0]) == {'id', 'ts', 'time', 'level', 'tag', 'msg'}
+    for i in range(80):
+        b.add_log('info', '系统', str(i))
+    assert len(b.logs) == 80
+    data = json.loads(b.telemetry_json())
+    assert [entry['id'] for entry in data['logs']] == list(range(43, 83))
+    assert data['diagnostics'] == {
+        'min_scan_m': None, 'front_clear_m': None, 'rear_clear_m': None,
+        'persons': 0, 'nearest_person_m': None, 'battery_v': None,
+        'cmd_vx': 0., 'cmd_wz': 0., 'blocked_reason': ''}
+
+
+def test_clear_logs_over_websocket(tmp_path):
+    b = Bridge(None, 'mapping', tmp_path)
+    b.add_log('warn', '安全', '测试')
+    with TestClient(create_app(b, tmp_path)) as client, client.websocket_connect('/ws') as ws:
+        assert ws.receive_json()['logs'][0]['msg'] == '测试'
+        ws.send_json({'type': 'clear_logs'})
+        assert ws.receive_json()['logs'] == []
+        b.add_log('warn', '安全', '测试')
+        assert ws.receive_json()['logs'][0]['id'] == 2
+
+
+def test_explore_and_filtered_rosout(tmp_path):
+    b = Bridge(None, 'mapping', tmp_path)
+    node = SimpleNamespace(bridge=b)
+    RosBridge.on_event(node, String(data='开始探索'))
+    RosBridge.on_event(node, String(data='{"tag":"导航","level":"info","msg":"前往未知边界探索"}'))
+    status = {'state': 'EXPLORING', 'reason': 'FRONTIER', 'recovery_level': 0}
+    RosBridge.on_explore(node, String(data=json.dumps(status)))
+    assert len(b.logs) == 2
+    status.update(reason='planner rejected, waiting for clearance', recovery_level=1)
+    RosBridge.on_explore(node, String(data=json.dumps(status)))
+    RosBridge.on_explore(node, String(data=json.dumps(dict(status, plan_ms=55))))
+    assert len(b.logs) == 3 and '脱困' in b.logs[-1]['msg']
+    assert b.explore['plan_ms'] == 55
+    RosBridge.on_rosout(node, Log(name='other', level=40, msg='Goal failed'))
+    RosBridge.on_rosout(node, Log(name='planner_server', level=20, msg='Goal failed'))
+    RosBridge.on_rosout(node, Log(name='planner_server', level=30, msg='unrelated'))
+    RosBridge.on_rosout(node, Log(name='collision_monitor', level=20, msg='Creating StopZone'))
+    assert len(b.logs) == 3
+    RosBridge.on_rosout(node, Log(name='planner_server', level=40, msg='Starting point in lethal space'))
+    assert '起点贴近' in b.logs[-1]['msg']
+    RosBridge.on_rosout(node, Log(name='collision_monitor', level=30, msg='SlowdownZone'))
+    assert b.logs[-1]['level'] == 'info' and b.logs[-1]['tag'] == '安全'
+
+
+def test_live_diagnostics_and_expiry(tmp_path):
+    b = Bridge(None, 'mapping', tmp_path)
+    node = SimpleNamespace(bridge=b)
+    scan = LaserScan(angle_min=0., angle_increment=math.pi / 4, range_min=.05, range_max=5.,
+                     ranges=[.19, .12, .01, float('nan'), .678, 6., float('inf'), 0.])
+    cmd = Twist()
+    cmd.linear.x, cmd.angular.z = .236, -.427
+    RosBridge.on_cmd_vel(node, cmd)
+    RosBridge.on_voltage(node, Float32(data=12.5))
+    with patch('time.monotonic', return_value=10.) as clock:
+        b.scan(scan)
+        scan.ranges[0] = .8
+        b.scan(scan)
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert (diag['min_scan_m'], diag['front_clear_m'], diag['rear_clear_m']) == (.12, .19, .68)
+        assert (diag['cmd_vx'], diag['cmd_wz'], diag['battery_v']) == (.24, -.43, 12.5)
+        assert '防撞' in diag['blocked_reason']
+        RosBridge.on_persons(node, String(data='{"boxes":[{"depth_m":1.8},{"depth_m":0.99}]}'))
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert diag['persons'] == 2 and diag['nearest_person_m'] == .99
+        assert '行人' in diag['blocked_reason']
+        b.estop = True
+        assert json.loads(b.telemetry_json())['diagnostics']['blocked_reason'] == '急停已按下'
+        b.estop = False
+        clock.return_value = 11.51
+        b.scan(scan)
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert diag['persons'] == 0 and diag['nearest_person_m'] is None
+        assert '拐角' in diag['blocked_reason']
+        clock.return_value = 12.
+        scan.ranges = [float('inf')] * 8
+        b.scan(scan)
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert diag['min_scan_m'] is None and diag['blocked_reason'] == ''
+
+
+def test_command_logs(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    for action in ('start', 'stop', 'save'):
+        b.ros.command('explore', {'action': action})
+    for engaged in (True, False):
+        b.ros.command('estop', {'engaged': engaged})
+    b.mode = 'localization'
+    b.ros.command('goal', {'x': 1., 'y': -2., 'yaw': 0.})
+    assert [entry['msg'] for entry in b.logs] == [
+        '开始全自动建图', '停止自主建图', '保存地图', '按下紧急停车', '解除紧急停车',
+        '发送定点导航目标 (1.00, -2.00)']
+    b.ros.on_goal_response(SimpleNamespace(result=lambda: SimpleNamespace(accepted=False)))
+    assert '拒绝' in b.logs[-1]['msg']
+
+
+BROWSER_MS = 1767225600123  # 2026-01-01 00:00:00.123 UTC
+
+
+def test_preflight_freshness_and_critical_checks(tmp_path, monkeypatch):
+    b = app_bridge('mapping', tmp_path)
+    monkeypatch.setenv('ROS_LOCALHOST_ONLY', '1')
+    with (patch('time.monotonic', return_value=10.) as now,
+          patch('shutil.disk_usage', return_value=SimpleNamespace(free=2**30)) as disk):
+        initial = json.loads(b.telemetry_json())['preflight']
+        assert not initial['ok'] and not initial['checks']['nav2']['ok']
+        assert initial['checks']['dds']['ok'] and initial['checks']['battery']['ok']
+        b.telemetry['pose'] = [0., 0., 0.]
+        b.ros.action.server_is_ready.return_value = True
+        RosBridge.check_nav_ready(b.ros)
+        b.scan(LaserScan())
+        b.camera_compressed(CompressedImage(data=b'\xff\xd8'))
+        assert not b.camera_frame and b.last_cam_rx == b.last_scan_rx == 10.
+        assert json.loads(b.telemetry_json())['preflight'] == initial
+        now.return_value = 11.
+        report = json.loads(b.telemetry_json())['preflight']
+        assert report['ok'] and report['checks']['camera']['ok']
+        assert report['ready_label'] == '整备就绪'
+        assert b.ros.action.server_is_ready.call_count == 1
+        RosBridge.on_voltage(b.ros, Float32(data=10.7))
+        report = b.preflight_report()
+        assert not report['ok'] and report['checks']['battery']['warn']
+        RosBridge.on_voltage(b.ros, Float32(data=10.8))
+        now.return_value = 12.5
+        assert not b.preflight_report()['checks']['lidar']['ok']
+        now.return_value = 13.
+        b.scan(LaserScan())
+        report = b.preflight_report()
+        assert not report['ok'] and not report['checks']['camera']['ok']
+        assert report['ready_label'] == '需关注 (1项)'
+        monkeypatch.delenv('ROS_LOCALHOST_ONLY')
+        with patch('time.time', return_value=946684800.):
+            assert b.preflight_report()['ready_label'] == '需关注 (3项)'
+        monkeypatch.setenv('ROS_LOCALHOST_ONLY', '1')
+        b.camera_compressed(CompressedImage(data=b'\xff\xd8'))
+        assert disk.call_count == 1
+        now.return_value = 15.
+        disk.return_value.free = 2**30 - 1
+        assert not b.preflight_report()['ok'] and disk.call_count == 2
+
+
+def test_live_clock_and_snapshot(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.explore = {'state': 'EXPLORING'}
+    with TestClient(create_app(b, tmp_path)) as client, client.websocket_connect('/ws') as ws:
+        telemetry(ws)
+        with (patch('time.time', return_value=946684800.),
+              patch('time.gmtime', return_value=time.gmtime(946684800)),
+              patch('subprocess.run') as run):
+            b.add_log('info', '系统', '启动')
+            b.recorder.add({'event': 'boot'}, timestamp=b.wall_time() - 1)
+            assert not client.get('/api/preflight').json()['checks']['clock']['ok']
+            for invalid in ('bad', 1735689599999, 10**30):
+                assert client.post('/api/preflight', json={'client_ms': invalid}).status_code == 400
+            report = command(ws, 'sync_clock', client_ms=BROWSER_MS)['preflight']
+            assert report['clock_mode'] == 'offset' and report['clock_status'] == 'virtual_synced'
+            assert b.wall_time() == pytest.approx(BROWSER_MS / 1000, abs=.001)
+            b.add_log('info', '系统', '测试')
+            assert b.logs[-1]['time'] == time.strftime('%H:%M:%S', time.localtime(BROWSER_MS / 1000))
+            assert b.logs[-1]['ts'] == round(BROWSER_MS / 1000, 2)
+            b.ros.tf.lookup_transform.side_effect = LookupError
+            b.ros.get_clock = lambda: Mock(now=lambda: Mock(nanoseconds=0))
+            RosBridge.tick(b.ros)
+            name = command(ws, 'snapshot')['snapshot']
+            assert name.startswith('flight_20260101T000000_')
+            boot, sample = map(json.loads, (tmp_path/name).read_text().splitlines())
+            assert boot['timestamp'] == b.wall_time() - 1 and sample['timestamp'] == b.wall_time()
+            assert b.logs[0]['time'] == b.logs[-1]['time']
+            b.explore = {}
+            assert client.post('/api/preflight', json={'client_ms': BROWSER_MS}).json()['checks']['clock']['ok']
+            assert client.post('/api/self_heal', json={}).status_code == 409
+            run.assert_not_called()
+
+
+def test_self_heal_requires_idle_stack(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.stack_cmd = 'dummy'
+    with patch.object(b, 'stop_stack') as stop, patch.object(b, 'start_stack') as start:
+        for state in ('STARTUP_SWEEP', 'EXPLORING', 'GAZING', 'ALIGNING', 'RECOVERING', 'RETURNING', 'SAVING'):
+            b.explore = {'state': state}
+            with pytest.raises(RuntimeError):
+                b.self_heal(BROWSER_MS)
+        b.explore = {'state': 'STOPPED'}
+        b.telemetry['nav']['status'] = 'NAVIGATING'
+        with pytest.raises(RuntimeError):
+            b.self_heal(BROWSER_MS)
+        b.ros.teleop_pub.publish.assert_not_called()
+        stop.assert_not_called()
+        start.assert_not_called()
+
+
+@pytest.mark.parametrize('outcome', [0, 1, subprocess.TimeoutExpired('date', 2), FileNotFoundError()])
+def test_self_heal_clock_only_between_stop_and_start(tmp_path, outcome):
+    b = app_bridge('localization', tmp_path)
+    b.stack_cmd, b.active_map = 'dummy', 'lab'
+    b.nav_ready = True
+    b.telemetry['pose'] = [0., 0., 0.]
+    order = Mock()
+    order.attach_mock(b.ros.teleop_pub.publish, 'zero')
+    utc = time.gmtime
+    with (patch('time.time', return_value=946684800.) as clock,
+          patch('time.gmtime', side_effect=lambda: utc(clock())),
+          patch('subprocess.run') as run):
+        b.stop_stack, b.start_stack = order.stop, order.start
+        order.attach_mock(run, 'date')
+
+        def set_date(*args, **kwargs):
+            if isinstance(outcome, Exception):
+                raise outcome
+            if not outcome:
+                clock.return_value = BROWSER_MS // 1000 + 2
+                # A ROS timer may run after date changes the OS clock but before sudo exits.
+                assert b.wall_time() == clock.return_value
+            return SimpleNamespace(returncode=outcome)
+
+        run.side_effect = set_date
+        b.sync_clock(BROWSER_MS)
+        clock.return_value += 2
+        assert b.self_heal() == {'ok': True}
+        assert [call[0] for call in order.method_calls] == ['zero', 'stop', 'date', 'start']
+        assert order.zero.call_args.args[0] == Twist()
+        run.assert_called_once_with(['sudo', '-n', 'date', '-u', '-s', '@1767225602'], timeout=2, capture_output=True)
+        assert b.clock_synced == (outcome == 0)
+        assert (b.clock_offset_s == 0.) == (outcome == 0)
+        assert b.wall_time() == pytest.approx(1767225602., abs=.2)
+        assert b.active_map == 'lab' and b.mode == 'localization'
+        assert not b.nav_ready and b.telemetry['pose'] is None
+        if not outcome:
+            assert b.logs[-1]['msg'] == '已与浏览器静默同步车端系统时钟'
+        b.ros.tf.clear.assert_called_once()
+
+
+def test_self_heal_http_and_ws(tmp_path, monkeypatch):
+    b = app_bridge('mapping', tmp_path)
+    b.stack_cmd = 'dummy'
+    monkeypatch.setenv('EXPLORE_AUTOSTART', 'true')
+    with (patch('subprocess.Popen') as launch, patch('subprocess.run') as run,
+          patch('time.gmtime', return_value=time.gmtime(BROWSER_MS // 1000)),
+          patch.object(b, 'stop_stack'), TestClient(create_app(b, tmp_path)) as client):
+        launch.return_value.poll.return_value = 0
+        b.explore = {'state': 'EXPLORING'}
+        assert client.post('/api/self_heal', json={}).status_code == 409
+        b.explore = {'state': 'IDLE'}
+        assert client.post('/api/self_heal', json={'client_ms': BROWSER_MS}).json() == {'ok': True}
+        with client.websocket_connect('/ws') as ws:
+            telemetry(ws)
+            assert command(ws, 'self_heal')['mode'] == 'mapping'
+        assert launch.call_count == 3
+        assert launch.call_args.kwargs['env']['EXPLORE_AUTOSTART'] == 'false'
+        assert launch.call_args.kwargs['env']['ROS_LOCALHOST_ONLY'] == '1'
+        run.assert_not_called()
+
+
+def test_lingering_stack_children_keep_virtual_time(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.stack_cmd, b.stack = 'dummy', Mock(pid=123)
+    b.stack.poll.return_value = 0
+    with (patch('time.time', return_value=946684800.),
+          patch('time.gmtime', return_value=time.gmtime(946684800)),
+          patch('os.killpg') as group, patch('subprocess.run') as run,
+          patch.object(b, 'start_stack') as start):
+        b.self_heal(BROWSER_MS)
+        group.assert_called_once_with(123, 0)
+        run.assert_not_called()
+        start.assert_called_once()
+        assert b.preflight_report()['clock_status'] == 'virtual_synced'

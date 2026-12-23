@@ -35,7 +35,7 @@ if command -v lsusb >/dev/null 2>&1; then
   BUS1_COUNT=$(lsusb | grep -c "Bus 001" || true)
   echo "  [INFO] USB Bus 001 device count: $BUS1_COUNT (Astra configured for 320x240@15Hz MJPEG to fit USB 2.0)"
 fi
-ACTIVE_ROS=$(pgrep -af "turn_on_wheeltec|lslidar|astra_camera|usb_cam_node_exe|slam_toolbox|nav2|bridge\.py" | grep -v "deploy_rdk\.sh" || true)
+ACTIVE_ROS=$(pgrep -af "turn_on_wheeltec|lslidar|astra_camera|usb_cam_node_exe|slam_toolbox|motion_gated_slam|nav2|robot_stack.launch.py|component_container|bridge\.py" | grep -v "deploy_rdk\.sh" || true)
 if [ -n "$ACTIVE_ROS" ]; then
   echo "  [WARN] Active ROS/driver processes currently occupying hardware:"
   echo "$ACTIVE_ROS" | sed 's/^/         /'
@@ -50,10 +50,14 @@ if [ "$CHECK_ONLY" = true ]; then
   exit 0
 fi
 
-if [ "$(date +%Y)" -lt 2025 ] && [ -f "$REPO_DIR/.sync_utc_time" ]; then
+if [ "$INSTALL_SERVICE" = true ]; then
+  sudo -v
+fi
+
+if [ -z "$ACTIVE_ROS" ] && [ "$(date -u +%Y)" -lt 2025 ] && [ -f "$REPO_DIR/.sync_utc_time" ]; then
   SYNC_UTC="$(cat "$REPO_DIR/.sync_utc_time")"
   echo "=== 1b. Syncing Board Clock (RTC was $(date +%Y), setting to $SYNC_UTC UTC) ==="
-  sudo date -u -s "$SYNC_UTC"
+  sudo -n date -u -s "$SYNC_UTC" || echo "  [WARN] Clock unchanged; use browser time on port 8080"
 fi
 
 echo "=== 2. Checking Network & Dependencies ==="
@@ -72,6 +76,13 @@ else
     cp -rn "$REPO_DIR/robot/offline_py/"* "$HOME/.local/lib/python3.10/site-packages/" 2>/dev/null || true
   fi
   python3 -c "import fastapi, uvicorn, websockets, starlette; print('  [OK] Python web stack ready offline')"
+fi
+
+# Validate before installation. Offline user autostart must also work without sudo.
+if [ "$INSTALL_SERVICE" = true ] || sudo -n true 2>/dev/null; then
+  DATE_RULE='wheeltec ALL=(ALL) NOPASSWD: /bin/date, /usr/bin/date'
+  sudo visudo -cf - <<< "$DATE_RULE"
+  sudo install -o root -g root -m 0440 /dev/stdin /etc/sudoers.d/wheeltec-date <<< "$DATE_RULE"
 fi
 
 echo "=== 3. Building WHEELTEC v2 Workspace ($ROBOT_WS) ==="

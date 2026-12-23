@@ -15,7 +15,7 @@ explorer_node:
     gaze_max_range_m: 2.40
     explore_timeout_s: 300.0
     goal_timeout_s: 30.0
-    no_progress_timeout_s: 12.0
+    no_progress_timeout_s: 8.0
     map_saver_service: /map_saver_server/save_map
     serialize_service: /slam_toolbox/serialize_pose_graph
 
@@ -23,11 +23,11 @@ global_costmap:
   global_costmap:
     ros__parameters:
       use_sim_time: false
-      footprint_padding: 0.06
+      footprint_padding: 0.015
       trinary_costmap: false
       lethal_cost_threshold: 100
       inflation_layer:
-        inflation_radius: 0.36
+        inflation_radius: 0.26
       static_layer:
         map_topic: /explore/navigation_map
 
@@ -48,6 +48,6 @@ planner_server:
     GridBased:
       plugin: nav2_smac_planner/SmacPlanner2D
       allow_unknown: false
-      tolerance: 0.10
-      cost_travel_multiplier: 4.0
+      tolerance: 0.25
+      cost_travel_multiplier: 2.5
       smooth_path: false

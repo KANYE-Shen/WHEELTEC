@@ -1,12 +1,15 @@
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -21,13 +24,15 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from nav_msgs.msg import OccupancyGrid, Path as NavPath
 import numpy as np
+from rcl_interfaces.msg import Log
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.logging import LoggingSeverity
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import CompressedImage, Image
-from std_msgs.msg import Bool, String
+from sensor_msgs.msg import CompressedImage, Image, LaserScan
+from std_msgs.msg import Bool, Float32, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
@@ -37,15 +42,56 @@ else:
     from recorder import Recorder
 
 
+MIN_EPOCH_S = 1735689600  # 2025-01-01 UTC
+EXPLORE_REASONS = {
+    'waiting for sensors and Nav2': '等待传感器与 Nav2 激活就绪',
+    'inspect quadrant': '执行初始 360° 环视建图',
+    'FRONTIER': '前往未知边界探索',
+    'COVERAGE': '补扫深度相机盲区',
+    'GAZE': '转向凝视确认细小障碍',
+    'TRANSIT': '绕行动态走廊过渡点',
+    'waiting for clearance': '前方空间受限或有行人，等待净空',
+    'planner rejected, waiting for clearance': '拐角起点紧贴膨胀区，规划受阻准备脱困',
+    'action failed, replanning': '当前路径受阻，重新规划新目标',
+    'operator stop': '已手动停止自主建图',
+    'inspection complete': '全图探索与盲区补扫完成',
+    'operator save': '手动保存地图', 'observing': '已到达目标，观察周围环境',
+    'face viewpoint': '调整朝向，对准观察点', 'time budget': '探索时间已到',
+    'map or pose graph save failed': '地图或位姿图保存失败', 'save timed out': '保存地图超时',
+    'invalid goal': '导航目标无效', 'startup spin blocked': '初始环视受阻',
+}
+EXPLORE_STATES = {
+    'IDLE': '等待开始探索', 'STARTUP_SWEEP': '初始环视', 'EXPLORING': '自主探索中',
+    'GAZING': '凝视观察', 'ALIGNING': '调整朝向', 'RETURNING': '返回起点',
+    'SAVING': '正在保存地图', 'COMPLETED': '建图完成', 'STOPPED': '探索已停止',
+}
+ROSOUT_NODES = {'planner_server', 'controller_server', 'bt_navigator', 'collision_monitor',
+                'explorer_node', 'motion_gated_slam', 'astra_filter', 'map_fuser'}
+NAV_WARNINGS = (
+    (('starting point in lethal space',), '起点贴近代价地图膨胀致命区，等待清理代价地图/脱困'),
+    (('failed to create plan', 'failed to generate a valid path'), '路径规划未找到可行路线，切换候选目标'),
+    (('failed to make progress',), '小车在当前位置推进受阻（触发进度保护），准备重规划或退离'),
+    (('goal failed', 'aborting handle'), '当前子目标执行中断，交由探索器切换策略'),
+)
+
+
 class Bridge:
-    def __init__(self, ros, mode, map_dir, stack_cmd=None, active_map=None):
+    def __init__(self, ros, mode, map_dir, stack_cmd=None, active_map=None, use_sim_time=False):
         self.ros = ros
         self.mode = mode
         self.map_dir = Path(map_dir)
+        self.use_sim_time = use_sim_time
         self.stack_cmd = stack_cmd
         self.active_map = active_map
         self.stack = None
-        self.stack_lock = threading.Lock()
+        self.stack_lock = threading.RLock()
+        self.clock_offset_s = 0.0
+        self.browser_epoch_s = None
+        self.clock_synced = time.gmtime().tm_year >= 2025
+        self.nav_ready = False
+        self.last_scan_rx = self.last_map_rx = self.last_cam_rx = -math.inf
+        self.last_odom_or_tf_rx = self.last_bpu_rx = -math.inf
+        self._preflight_at = self._disk_at = -math.inf
         self.map_rev = 0
         self.map_frame = b''
         self.map_signature = None
@@ -53,6 +99,14 @@ class Bridge:
         self.explore = {}
         self.plan = []
         self.estop = False
+        self.logs = deque(maxlen=80)
+        self.log_seq = 0
+        self.last_event = None
+        self.diagnostics = dict(min_scan_m=None, front_clear_m=None, rear_clear_m=None,
+                                persons=0, nearest_person_m=None, battery_v=None,
+                                cmd_vx=0., cmd_wz=0., blocked_reason='')
+        self.last_scan = -math.inf
+        self.scan_geometry = None
         self.camera_clients = 0
         self.camera_frame = b''
         self.camera_stamp = 0.0
@@ -61,6 +115,146 @@ class Bridge:
         self.clients = set()
         self.recorder = Recorder()
         self.lock = threading.Lock()
+
+    def _os_time(self):
+        now = time.time()
+        # The OS can step before sudo returns; do not apply the cold-boot offset twice.
+        if not self.clock_synced and now >= MIN_EPOCH_S:
+            self.clock_offset_s = 0.
+        self.clock_synced = now >= MIN_EPOCH_S
+        return now
+
+    def wall_time(self):
+        return self._os_time() + self.clock_offset_s
+
+    def sync_clock(self, client_ms):
+        if (not isinstance(client_ms, (int, float)) or
+                not MIN_EPOCH_S * 1000 <= client_ms < 253402300800000):
+            raise ValueError('invalid client_ms')
+        with self.lock:
+            self.browser_epoch_s = client_ms / 1000.
+            offset = self.browser_epoch_s - self._os_time()
+            new_offset = offset if abs(offset) > 5. else 0.
+            delta = new_offset - self.clock_offset_s
+            self.clock_offset_s = new_offset
+            # Keep the cold-boot history rather than aging it out by decades on first sync.
+            if abs(delta) > 5.:
+                for entry in self.logs:
+                    entry['ts'] = round(entry['ts'] + delta, 2)
+                    entry['time'] = time.strftime('%H:%M:%S', time.localtime(entry['ts']))
+                self.recorder.samples = deque((t + delta, v) for t, v in self.recorder.samples)
+            self._preflight_at = -math.inf
+
+    def record(self, pose, **extra):
+        with self.lock:
+            self.recorder.add(dict(pose=pose, nav=self.telemetry['nav'].copy(),
+                                   map_rev=self.map_rev, estop=self.estop, **extra),
+                              timestamp=self.wall_time())
+
+    def snapshot(self):
+        now = self.wall_time()
+        path = self.recorder.snapshot(self.map_dir, now=now)
+        # Recorder uses the OS clock for its filename even with an explicit sample cutoff.
+        if self.clock_offset_s:
+            stamp = datetime.fromtimestamp(now, timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
+            path = path.rename(path.with_name(f'flight_{stamp}.jsonl'))
+        return path
+
+    def preflight_report(self, *, cached=False):
+        now = time.monotonic()
+        with self.lock:
+            if cached and now - self._preflight_at < 1.:
+                return self._preflight
+            if now - self._disk_at >= 5.:
+                try:
+                    self._free_gb = shutil.disk_usage(self.map_dir).free / 2**30
+                except OSError:
+                    self._free_gb = None
+                self._disk_at = now
+            free = self._free_gb
+            tf = self.telemetry['pose'] is not None
+            lidar = now - self.last_scan_rx < 2.5
+            camera = now - self.last_cam_rx < 3.
+            bat = self.diagnostics['battery_v']
+            low = bat is not None and bat < 10.8
+            dds = os.environ.get('ROS_LOCALHOST_ONLY') == '1'
+            self._os_time()
+            aligned = self.clock_synced or bool(self.clock_offset_s)
+            checks = {
+                'tf': dict(ok=tf, detail='定位TF正常' if tf else '等待TF树'),
+                'lidar': dict(ok=lidar, detail='雷达在线' if lidar else '雷达无数据'),
+                'camera': dict(ok=camera, detail='Astra在线' if camera else '相机待命/异常'),
+                'nav2': dict(ok=self.nav_ready, detail='Nav2已激活' if self.nav_ready else '等待Nav2激活'),
+                'battery': dict(ok=not low, warn=low, detail='未读取' if bat is None else f'{bat:.1f}V'),
+                'clock': dict(ok=aligned, detail='时钟已对齐' if aligned else 'RTC未同步'),
+                'disk': dict(ok=free is not None and free >= 1.,
+                             detail='无法读取磁盘' if free is None else f'剩余 {free:.1f}GB'),
+                'dds': dict(ok=dds, detail='本地回环锁定' if dds else 'WiFi组播未隔离'),
+            }
+            failed = sum(not v['ok'] for v in checks.values())
+            self._preflight = dict(ok=not failed, checks=checks,
+                ready_label=f'需关注 ({failed}项)' if failed else '整备就绪',
+                clock_mode='offset' if self.clock_offset_s else 'os',
+                clock_status='synced' if self.clock_synced else 'virtual_synced' if aligned else 'unsynced')
+            self._preflight_at = now
+            return self._preflight
+
+    def add_log(self, level, tag, msg):
+        if level not in ('info', 'warn', 'error', 'recovery'):
+            level = 'info'
+        with self.lock:
+            now = self.wall_time()
+            if self.logs:
+                last = self.logs[-1]
+                if last['tag'] == tag and last['msg'] == msg and now - last['ts'] < 2.5:
+                    return
+            self.log_seq += 1
+            self.logs.append(dict(id=self.log_seq, ts=round(now, 2),
+                                  time=time.strftime('%H:%M:%S', time.localtime(now)),
+                                  level=level, tag=tag, msg=msg))
+
+    def scan(self, msg):
+        now = time.monotonic()
+        self.last_scan_rx = now
+        if now - self.last_scan < .25:
+            return
+        self.last_scan = now
+        ranges = np.asarray(msg.ranges, dtype=np.float32)
+        geometry = (ranges.size, msg.angle_min, msg.angle_increment)
+        if geometry != self.scan_geometry:
+            angles = msg.angle_min + np.arange(ranges.size) * msg.angle_increment
+            angles = np.abs((angles + np.pi) % (2 * np.pi) - np.pi)
+            self.front_mask, self.rear_mask = angles <= .52, angles >= 2.35
+            self.scan_geometry = geometry
+        valid = (np.isfinite(ranges) & (ranges > 0) & (ranges >= msg.range_min)
+                 & (ranges <= msg.range_max))
+
+        def minimum(mask):
+            value = float(ranges.min(where=mask, initial=np.inf))
+            return value if math.isfinite(value) else None
+
+        nearest = minimum(valid)
+        front, rear = minimum(valid & self.front_mask), minimum(valid & self.rear_mask)
+        with self.lock:
+            self.diagnostics.update(min_scan_m=nearest, front_clear_m=front, rear_clear_m=rear)
+
+    def _diagnostics_snapshot(self):
+        d = self.diagnostics.copy()
+        if time.monotonic() - self.last_bpu_rx > 1.5:
+            d.update(persons=0, nearest_person_m=None)
+        person, front, nearest = d['nearest_person_m'], d['front_clear_m'], d['min_scan_m']
+        if self.estop:
+            d['blocked_reason'] = '急停已按下'
+        elif person is not None and person < 1.3:
+            d['blocked_reason'] = f'前方 {person:.2f}m 检测到行人，主动避让'
+        elif front is not None and front < .20:
+            d['blocked_reason'] = f'正前方仅剩 {front:.2f}m，防撞保护介入'
+        elif nearest is not None and nearest < .16:
+            d['blocked_reason'] = f'侧方/拐角距障碍仅 {nearest:.2f}m（紧贴边缘）'
+        for key in ('min_scan_m', 'front_clear_m', 'rear_clear_m'):
+            if d[key] is not None:
+                d[key] = round(d[key], 2)
+        return d
 
     def telemetry_json(self):
         with self.lock:
@@ -72,9 +266,11 @@ class Bridge:
                     'can_switch_mode': self.stack_cmd is not None,
                     'active_map': self.active_map,
                     'explore': self.explore, 'plan': self.plan,
+                    'logs': list(self.logs)[-40:], 'diagnostics': self._diagnostics_snapshot(),
                     'gaze': self.telemetry.get('gaze'), 'estop': self.estop,
                     'recorder': {'seconds': 60, 'samples': len(self.recorder.samples)}}
-        return json.dumps(data, separators=(',', ':'))
+        data['preflight'] = self.preflight_report(cached=True)
+        return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
     def _validate_map_name(self, map_name):
         if not isinstance(map_name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', map_name):
@@ -84,7 +280,17 @@ class Bridge:
             raise ValueError(f'map not found: {map_name}')
         return prefix
 
-    def start_stack(self):
+    @contextmanager
+    def stack_operation(self):
+        # Never queue motion or a second restart behind an in-progress shutdown.
+        if not self.stack_lock.acquire(blocking=False):
+            raise RuntimeError('stack restart in progress')
+        try:
+            yield
+        finally:
+            self.stack_lock.release()
+
+    def start_stack(self, *, recovery=False):
         if not self.stack_cmd:
             return
         with self.stack_lock:
@@ -95,32 +301,92 @@ class Bridge:
             prefix = str(self.map_dir / (self.active_map if self.mode == 'localization' and self.active_map else 'lab_map'))
             cmd = base + [self.mode, prefix]
             kwargs = {'start_new_session': True} if os.name == 'posix' else {}
+            if recovery:
+                kwargs['env'] = dict(os.environ, EXPLORE_AUTOSTART='false', ROS_LOCALHOST_ONLY='1')
             self.stack = subprocess.Popen(cmd, **kwargs)
 
     def stop_stack(self):
         with self.stack_lock:
             proc = self.stack
-            self.stack = None
-        if proc is None or proc.poll() is not None:
-            return
-        if os.name == 'posix':
-            for sig, timeout in ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+            if proc is None or proc.poll() is not None:
+                self.stack = None
+                return
+            if os.name == 'posix':
+                for sig, timeout in ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except ProcessLookupError:
+                        break
+                    try:
+                        proc.wait(timeout=timeout)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            else:
+                proc.terminate()
                 try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=timeout)
-                    break
+                    proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
-                    continue
-        else:
-            proc.terminate()
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            if proc.poll() is None:
+                raise RuntimeError('stack did not stop')
+            self.stack = None
+
+    def _align_stopped_clock(self, proc):
+        epoch = self.wall_time()
+        # ROS 2 builtin_interfaces/Time.sec is signed int32. Never step a simulator host.
+        if self.use_sim_time or time.gmtime().tm_year >= 2025 or not MIN_EPOCH_S <= epoch < 2**31:
+            return
+        # A launch parent can exit before its children. Keep virtual time in that case.
+        if proc is not None and os.name == 'posix':
             try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
+                os.killpg(proc.pid, 0)
+                return
+            except ProcessLookupError:
+                pass
+        try:
+            result = subprocess.run(['sudo', '-n', 'date', '-u', '-s', f'@{int(epoch)}'],
+                                    timeout=2, capture_output=True)
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            self.clock_offset_s = 0.
+            self.clock_synced = True
+            self.add_log('info', '系统', '已与浏览器静默同步车端系统时钟')
+        else:
+            self.add_log('warn', '系统', '系统校时未成功，继续使用浏览器时间')
+
+    def _reset_stack_state(self):
+        # The web node outlives the managed stack, including its cached transforms.
+        if self.ros is not None:
+            self.ros.tf.clear()
+        with self.lock:
+            self.telemetry.update(pose=None, gaze=None, nav={'status': 'IDLE'})
+            self.nav_ready = False
+            self.last_scan_rx = self.last_map_rx = self.last_cam_rx = -math.inf
+            self.last_odom_or_tf_rx = self.last_bpu_rx = self._preflight_at = -math.inf
+            self.plan, self.explore = [], {}
+            self.map_signature, self.map_frame = None, b''
+
+    def self_heal(self, client_ms=None):
+        if not self.stack_cmd:
+            raise RuntimeError('self-heal requires a managed stack')
+        with self.stack_operation():
+            if (self.telemetry['nav']['status'] == 'NAVIGATING' or
+                    self.explore.get('state') not in (None, '', 'IDLE', 'STOPPED', 'COMPLETED')):
+                raise RuntimeError('请先停止导航或探索，再进行一键整备')
+            if client_ms is not None:
+                self.sync_clock(client_ms)
+            self.add_log('recovery', '系统', '开始一键整备自愈：停止栈、清理残留DDS与USB占用、对齐时钟并冷重启…')
+            if self.ros is not None:
+                self.ros.teleop_pub.publish(Twist())
+            proc = self.stack
+            self.stop_stack()
+            self._align_stopped_clock(proc)
+            self._reset_stack_state()
+            self.start_stack(recovery=True)
+            return {'ok': True}
 
     def switch_mode(self, mode, map_name=None):
         if not self.stack_cmd:
@@ -131,23 +397,22 @@ class Bridge:
             self._validate_map_name(map_name)
         else:
             map_name = None
-        if self.estop:
-            raise RuntimeError('release E-Stop before switching mode')
-        if self.telemetry.get('nav', {}).get('status') == 'NAVIGATING':
-            raise RuntimeError('cancel active navigation goal before switching mode')
-        self.stop_stack()
-        with self.lock:
-            self.mode = mode
-            self.active_map = map_name
-            self.map_signature = None
-            self.map_frame = b''
-            self.plan = []
-            self.explore = {}
-            self.telemetry['nav'] = {'status': 'IDLE'}
-        self.start_stack()
-        return {'ok': True, 'mode': self.mode, 'active_map': self.active_map}
+        with self.stack_operation():
+            if self.estop:
+                raise RuntimeError('release E-Stop before switching mode')
+            if self.telemetry.get('nav', {}).get('status') == 'NAVIGATING':
+                raise RuntimeError('cancel active navigation goal before switching mode')
+            self.stop_stack()
+            with self.lock:
+                self.mode = mode
+                self.active_map = map_name
+            self._reset_stack_state()
+            self.start_stack()
+            self.add_log('info', '系统', '切换至定位导航模式' if mode == 'localization' else '切换至建图模式')
+            return {'ok': True, 'mode': self.mode, 'active_map': self.active_map}
 
     def map(self, msg):
+        self.last_map_rx = time.monotonic()
         data = np.asarray(msg.data, dtype=np.int8).reshape(msg.info.height, msg.info.width)
         origin = msg.info.origin
         q = origin.orientation
@@ -169,7 +434,7 @@ class Bridge:
                 yaw) + png.tobytes()
 
     def camera_compressed(self, msg):
-        now = time.monotonic()
+        now = self.last_cam_rx = time.monotonic()
         if not self.camera_clients or now-self.last_camera_encode < .1:
             return
         payload = bytes(msg.data)
@@ -182,7 +447,7 @@ class Bridge:
             self.last_compressed_camera = now
 
     def camera(self, msg):
-        now = time.monotonic()
+        now = self.last_cam_rx = time.monotonic()
         if (not self.camera_clients or now-self.last_camera_encode < .1
                 or now-self.last_compressed_camera < 1.0):
             return
@@ -217,7 +482,14 @@ class RosBridge(Node):
         map_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(OccupancyGrid, '/map', bridge.map, map_qos)
+        self.create_subscription(String, '/explore/events', self.on_event, 20)
         self.create_subscription(String, '/explore/status', self.on_explore, 10)
+        self.create_subscription(Log, '/rosout', self.on_rosout,
+                                 QoSProfile(depth=30, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_subscription(LaserScan, '/scan', bridge.scan, qos_profile_sensor_data)
+        self.create_subscription(String, '/perception/person_boxes', self.on_persons, 5)
+        self.create_subscription(Twist, '/cmd_vel', self.on_cmd_vel, 5)
+        self.create_subscription(Float32, '/PowerVoltage', self.on_voltage, 5)
         self.create_subscription(NavPath, '/plan', self.on_plan, 5)
         # Create camera subscriptions once at init to avoid FastDDS + Python GIL deadlock
         # during dynamic create_subscription/destroy_subscription; callbacks exit in <1 us when idle.
@@ -229,12 +501,96 @@ class RosBridge(Node):
         self.explore_clients = {name: self.create_client(Trigger, '/explore/'+name)
                                 for name in ('start', 'stop', 'save_map')}
         self.create_timer(.1, self.tick)
+        self.create_timer(1., self.check_nav_ready)
+
+    def check_nav_ready(self):
+        self.bridge.nav_ready = bool(self.action.server_is_ready())
+
+    def on_event(self, msg):
+        try:
+            event = json.loads(msg.data)
+        except json.JSONDecodeError:
+            event = msg.data
+        if isinstance(event, str):
+            event = {'msg': event}
+        if isinstance(event, dict) and isinstance(event.get('msg'), str) and event['msg'].strip():
+            self.bridge.add_log(event.get('level', 'info'), event.get('tag') or '探索', event['msg'])
+            self.bridge.last_event = (time.monotonic(), event['msg'])
 
     def on_explore(self, msg):
         try:
-            self.bridge.explore = json.loads(msg.data)
+            status = json.loads(msg.data)
         except json.JSONDecodeError:
-            self.bridge.explore = {'state': msg.data}
+            status = {'state': msg.data}
+        if not isinstance(status, dict):
+            return
+        b = self.bridge
+        with b.lock:
+            previous, b.explore = b.explore, status
+        if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level')):
+            return
+        state, reason = status.get('state'), status.get('reason')
+        if not isinstance(state, str) or (reason is not None and not isinstance(reason, str)):
+            return
+        recovery = status.get('recovery_level', 0)
+        text = (EXPLORE_REASONS.get(reason) or status.get('decision')
+                or EXPLORE_STATES.get(state, '探索状态更新'))
+        event, b.last_event = b.last_event, None
+        if event and time.monotonic() - event[0] < 2.5 and event[1] in (text, status.get('decision')):
+            return
+        level = 'info'
+        if recovery and recovery != previous.get('recovery_level'):
+            level, text = 'recovery', f'脱困等级 {recovery}：{text}'
+        elif reason in ('planner rejected, waiting for clearance', 'action failed, replanning'):
+            level = 'recovery'
+        elif reason == 'waiting for clearance':
+            level = 'warn'
+        elif state == 'STOPPED' and reason and reason != 'operator stop':
+            level = 'error'
+        if state == 'COMPLETED' and reason == 'operator save':
+            text = '地图已保存'
+        elif state in ('RETURNING', 'SAVING') and reason in EXPLORE_REASONS:
+            text += '，' + EXPLORE_STATES[state]
+        b.add_log(level, '探索', text)
+
+    def on_rosout(self, msg):
+        node = msg.name.rsplit('.', 1)[-1].rsplit('/', 1)[-1]
+        if node not in ROSOUT_NODES or msg.level < LoggingSeverity.WARN:
+            return
+        text = msg.msg.lower()
+        if node == 'collision_monitor':
+            if 'stopzone' in text or 'stopping robot' in text:
+                self.bridge.add_log('warn', '安全', '触发近距防撞停障区（<19.5cm 有障碍），已刹停保护')
+            elif 'slowdownzone' in text:
+                self.bridge.add_log('info', '安全', '进入近距减速区，自动限速通过')
+            return
+        for phrases, translation in NAV_WARNINGS:
+            if any(phrase in text for phrase in phrases):
+                self.bridge.add_log('warn', '导航', translation)
+                return
+
+    def on_persons(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        boxes = data.get('boxes') if isinstance(data, dict) else data
+        if not isinstance(boxes, list):
+            return
+        depths = [box.get('depth_m') for box in boxes if isinstance(box, dict)]
+        nearest = min((d for d in depths if isinstance(d, (int, float)) and 0 < d < math.inf),
+                      default=None)
+        with self.bridge.lock:
+            self.bridge.last_bpu_rx = time.monotonic()
+            self.bridge.diagnostics.update(persons=len(depths), nearest_person_m=nearest)
+
+    def on_cmd_vel(self, msg):
+        with self.bridge.lock:
+            self.bridge.diagnostics.update(cmd_vx=round(msg.linear.x, 2), cmd_wz=round(msg.angular.z, 2))
+
+    def on_voltage(self, msg):
+        with self.bridge.lock:
+            self.bridge.diagnostics['battery_v'] = msg.data if math.isfinite(msg.data) else None
 
     def on_plan(self, msg):
         poses = msg.poses
@@ -248,14 +604,13 @@ class RosBridge(Node):
             p, q = t.translation, t.rotation
             yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
             pose = [p.x, p.y, yaw]
+            self.bridge.last_odom_or_tf_rx = time.monotonic()
         except Exception:
             pose = None
         self.bridge.telemetry['pose'] = pose
         self.bridge.telemetry['gaze'] = [*pose, 1.0193, 2.4] if pose else None
         self.bridge.telemetry['sim_time'] = self.get_clock().now().nanoseconds / 1e9
-        self.bridge.recorder.add({'pose': pose, 'nav': self.bridge.telemetry['nav'].copy(),
-                                  'map_rev': self.bridge.map_rev,
-                                  'estop': self.bridge.estop})
+        self.bridge.record(pose)
 
     @staticmethod
     def number(data, key):
@@ -285,6 +640,7 @@ class RosBridge(Node):
             b.telemetry['nav'] = {'status': 'NAVIGATING', 'goal': [x, y, yaw]}
             self.action.send_goal_async(goal, feedback_callback=self.on_feedback).add_done_callback(
                 self.on_goal_response)
+            b.add_log('info', '导航', f'发送定点导航目标 ({x:.2f}, {y:.2f})')
         elif kind == 'cancel':
             self.cancel_requested = True
             if self.goal_handle:
@@ -316,6 +672,7 @@ class RosBridge(Node):
                 # A mux lock blocks new commands; it does not brake the last Twist.
                 self.teleop_pub.publish(Twist())
             self.estop_pub.publish(Bool(data=engaged))
+            b.add_log('warn' if engaged else 'info', '安全', '按下紧急停车' if engaged else '解除紧急停车')
             if engaged:
                 self.command('cancel', {})
                 if self.bridge.explore.get('state') not in (None, 'IDLE', 'COMPLETED', 'STOPPED'):
@@ -332,6 +689,8 @@ class RosBridge(Node):
             if not client.service_is_ready():
                 raise ValueError(f'/explore/{action} is not ready')
             client.call_async(Trigger.Request())
+            b.add_log('info', '探索', {'start': '开始全自动建图', 'stop': '停止自主建图',
+                                     'save_map': '保存地图'}[action])
         else:
             raise ValueError('unknown command')
 
@@ -343,6 +702,7 @@ class RosBridge(Node):
             handle = future.result()
             if not handle.accepted:
                 self.bridge.telemetry['nav']['status'] = 'FAILED'
+                self.bridge.add_log('warn', '导航', 'Nav2 拒绝了定点导航目标')
                 return
             self.goal_handle = handle
             if self.cancel_requested:
@@ -350,6 +710,7 @@ class RosBridge(Node):
             handle.get_result_async().add_done_callback(self.on_goal_result)
         except Exception:
             self.bridge.telemetry['nav']['status'] = 'FAILED'
+            self.bridge.add_log('error', '导航', '未能获取 Nav2 目标响应')
 
     def on_goal_result(self, future):
         status = future.result().status
@@ -365,10 +726,7 @@ class RosBridge(Node):
             stamp = self.get_clock().now().nanoseconds / 1e9
             self.bridge.telemetry['nav']['result_pose'] = pose
             self.bridge.telemetry['nav']['result_time'] = stamp
-            self.bridge.recorder.add({'event': 'goal_complete', 'pose': pose,
-                                      'nav': self.bridge.telemetry['nav'].copy(),
-                                      'map_rev': self.bridge.map_rev,
-                                      'estop': self.bridge.estop})
+            self.bridge.record(pose, event='goal_complete')
         self.goal_handle = None
 
 
@@ -391,6 +749,27 @@ def create_app(bridge, static_dir):
                 'estop': bridge.estop, 'clients': len(bridge.clients),
                 'can_switch_mode': bridge.stack_cmd is not None,
                 'active_map': bridge.active_map}
+
+    @app.get('/api/preflight')
+    def preflight():
+        return bridge.preflight_report()
+
+    @app.post('/api/preflight')
+    def sync_clock(data: dict):
+        try:
+            bridge.sync_clock(data.get('client_ms'))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return bridge.preflight_report()
+
+    @app.post('/api/self_heal')
+    async def self_heal(data: dict = None):
+        try:
+            return await asyncio.to_thread(bridge.self_heal, (data or {}).get('client_ms'))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post('/api/mode')
     def set_mode(data: dict):
@@ -445,9 +824,20 @@ def create_app(bridge, static_dir):
                                 bridge.camera_clients += 1 if enabled else -1
                                 ws.camera_enabled = enabled
                                 ws.camera_stamp = bridge.camera_stamp
+                        elif kind == 'clear_logs':
+                            with bridge.lock:
+                                bridge.logs.clear()
+                                bridge.last_event = None
                         elif kind == 'snapshot':
-                            path = bridge.recorder.snapshot(bridge.map_dir)
+                            path = bridge.snapshot()
                             await ws.send_json({'snapshot': path.name})
+                        elif kind == 'sync_clock':
+                            bridge.sync_clock(data.get('client_ms'))
+                        elif kind == 'self_heal':
+                            await asyncio.to_thread(bridge.self_heal, data.get('client_ms'))
+                        elif kind in ('goal', 'teleop') or (kind == 'explore' and data.get('action') != 'stop'):
+                            with bridge.stack_operation():
+                                bridge.ros.command(kind, data)
                         elif kind == 'switch_mode':
                             await asyncio.to_thread(
                                 bridge.switch_mode, data.get('mode'), data.get('map_name'))
@@ -494,7 +884,8 @@ def main():
 
     rclpy.init(args=['--ros-args', '-p', 'use_sim_time:='+str(args.use_sim_time).lower()],
                signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
-    bridge = Bridge(None, args.mode, args.map_dir, stack_cmd=args.stack_cmd, active_map=args.active_map)
+    bridge = Bridge(None, args.mode, args.map_dir, stack_cmd=args.stack_cmd,
+                    active_map=args.active_map, use_sim_time=args.use_sim_time)
     ros = RosBridge(bridge, compressed_only=args.compressed_camera)
     bridge.ros = ros
     executor = SingleThreadedExecutor()

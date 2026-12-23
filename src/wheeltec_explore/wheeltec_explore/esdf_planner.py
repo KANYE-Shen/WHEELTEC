@@ -78,7 +78,7 @@ class AstraCoverage:
             cv2.fillConvexPoly(self.seen, sector, 1, shift=8)
 
 
-def reachability(grid, g, pose, clearance):
+def reachability(grid, g, pose, clearance, snap_radius=.45):
     esdf = cv2.distanceTransform((grid < 50).astype(np.uint8), cv2.DIST_L2, 5)*g.res
     safe = (grid >= 0) & (grid < 50) & (esdf >= clearance)
     _, labels = cv2.connectedComponents(safe.astype(np.uint8), connectivity=8)
@@ -87,7 +87,7 @@ def reachability(grid, g, pose, clearance):
     if not g.inside(u, v) or not safe[v, u]:
         rows, cols = np.nonzero(safe)
         d2 = (cols-x)**2 + (rows-y)**2
-        if not d2.size or d2.min() > (.45/g.res)**2:
+        if not d2.size or d2.min() > (snap_radius/g.res)**2:
             return esdf, np.zeros_like(safe)
         i = d2.argmin()
         u, v = cols[i], rows[i]
@@ -156,16 +156,48 @@ class Planner:
         self.deferred = []
         self.visits = []
         self.pedestrians = {}
-        self.edges = None
+        self.edges = self.scan_hits = None
 
     def scan_edges(self, pose, ranges, angles):
         # A thin leg can subtend just one beam, which SLAM's speckle filter
         # deliberately drops. Use these edges for looking only, never mapping.
         x, y, a = pose
         r = np.where(np.isfinite(ranges), ranges, np.inf)
+        near = (r > 0) & (r < 2.)
+        theta = angles[near]+a
+        self.scan_hits = (x+.03163*cos(a)+r[near]*np.cos(theta),
+                          y+.03163*sin(a)+r[near]*np.sin(theta))
         isolated = (r < self.far) & (r > self.near) & (np.roll(r, 2) > r+.2) & (np.roll(r, -2) > r+.2)
         d, theta = r[isolated], angles[isolated]+a
         self.edges = x+.03163*cos(a)+d*np.cos(theta), y+.03163*sin(a)+d*np.sin(theta)
+
+    def escape_pose(self, grid, g, pose, *, forward_only=False):
+        """Rank visible, known-free stops, including live returns missing from SLAM."""
+        x, y = g.cells(*pose[:2])
+        if not g.inside(round(x), round(y)):
+            return None
+        if self.scan_hits is not None:
+            col, row = np.rint(g.cells(*self.scan_hits)).astype(int)
+            valid = g.inside(col, row)
+            grid = grid.copy()
+            grid[row[valid], col[valid]] = 100
+        esdf = cv2.distanceTransform((grid < 50).astype(np.uint8), cv2.DIST_L2, 5)*g.res
+        v, u = np.nonzero((grid >= 0) & (grid < 50) & (esdf >= .20))
+        distance = np.hypot(u-x, v-y)*g.res
+        idx = np.flatnonzero((distance >= .25-1e-6) & (distance <= .90+1e-6))
+        if forward_only:
+            # After a spin, recheck the short step against the newly visible scan.
+            heading = np.arctan2(v[idx]-y, u[idx]-x)+g.origin[2]
+            idx = idx[np.cos(heading-pose[2]) >= cos(.35)]
+        if not idx.size:
+            return None
+        blocked = (grid < 0) | (grid >= 65)
+        blocked[round(y), round(x)] = False  # start cell can be stale
+        idx = idx[sight(blocked, x, y, u[idx], v[idx])]
+        if idx.size:
+            i = idx[esdf[v[idx], u[idx]].argmax()]
+            wx, wy = g.world(u[i], v[i])
+            return wx, wy, atan2(wy-pose[1], wx-pose[0])
 
     def track(self, pose, centres, now):
         x, y, yaw = pose
@@ -304,13 +336,15 @@ class Planner:
                 tx, ty = g.world(col, row)
                 return wx, wy, atan2(ty-wy, tx-wx)
 
-    def plan_next_target(self, grid, g, pose, seen, now, departure=None, yield_gaze=False):
+    def plan_next_target(self, grid, g, pose, seen, now, departure=None, yield_gaze=False, relax_level=0):
         start = perf_counter()
-        esdf, safe = reachability(grid, g, pose, self.clearance)
+        relaxed = relax_level >= 1
+        clearance = min(self.clearance, .13) if relaxed else self.clearance
+        esdf, safe = reachability(grid, g, pose, clearance, .75 if relaxed else .45)
         free = (grid >= 0) & (grid < 50)
         # Do not let a tight doorway (< 2*clearance, passable by 0.237 m wide mini_4wd)
         # pinch the robot into a tiny pocket and falsely report 100% map coverage.
-        if self.clearance > .16 and np.count_nonzero(safe) < .75*np.count_nonzero(free & (esdf >= .16)):
+        if clearance > .16 and np.count_nonzero(safe) < .75*np.count_nonzero(free & (esdf >= .16)):
             esdf, safe = reachability(grid, g, pose, .16)
         unknown = grid < 0
         band = cv2.distanceTransform((~safe).astype(np.uint8), cv2.DIST_L2, 5)*g.res <= .35
@@ -340,13 +374,15 @@ class Planner:
         travel = np.hypot(x-pose[0], y-pose[1])
         # A standoff must also leave room for the goal tolerance and skid
         # during alignment. Narrow aisles are still usable in transit.
-        valid = (travel >= .36) & (esdf[rows, cols] >= .32)
+        min_travel, min_clear = (.22, .20) if relaxed else (.36, .32)
+        valid = (travel >= min_travel) & (esdf[rows, cols] >= min_clear)
         self.deferred = [entry for entry in self.deferred if entry[2] > now]
         for bx, by, until in self.failures + self.deferred:
             if until > now:
                 valid &= (x-bx)**2+(y-by)**2 >= .45**2
-        for bx, by in self.visits:
-            valid &= (x-bx)**2+(y-by)**2 >= .55**2
+        if not relaxed:
+            for bx, by in self.visits:
+                valid &= (x-bx)**2+(y-by)**2 >= .55**2
         if traffic is not None:
             valid &= traffic[rows, cols] >= STOP_CLEARANCE
         if departure is not None:
@@ -387,7 +423,7 @@ class Planner:
                 cr, cc = np.nonzero(corridor_safe)
                 if cr.size:
                     cd2 = (cc-rx)**2 + (cr-ry)**2
-                    if cd2.min() <= (.55/g.res)**2:
+                    if cd2.min() <= ((.75 if relaxed else .55)/g.res)**2:
                         ci = cd2.argmin()
                         au, av = int(cc[ci]), int(cr[ci])
             if g.inside(au, av):

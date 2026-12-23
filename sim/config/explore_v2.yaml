@@ -1,5 +1,6 @@
 explorer_node:
   ros__parameters:
+    use_sim_time: true
     autostart: false
     auto_save: true
     return_to_start: false
@@ -14,7 +15,7 @@ explorer_node:
     gaze_max_range_m: 2.40
     explore_timeout_s: 170.0
     goal_timeout_s: 30.0
-    no_progress_timeout_s: 12.0
+    no_progress_timeout_s: 8.0
     map_saver_service: /map_saver_server/save_map
     serialize_service: /slam_toolbox/serialize_pose_graph
 
@@ -22,12 +23,12 @@ explorer_node:
 global_costmap:
   global_costmap:
     ros__parameters:
-      footprint_padding: 0.085
+      footprint_padding: 0.015
       # Humble StaticLayer reads both parameters from its costmap node.
       trinary_costmap: false
       lethal_cost_threshold: 100
       inflation_layer:
-        inflation_radius: 0.40
+        inflation_radius: 0.26
       static_layer:
         map_topic: /explore/navigation_map
 controller_server:
@@ -36,7 +37,7 @@ controller_server:
       rotate_to_heading_angular_vel: 1.20
       max_angular_accel: 3.5
       desired_linear_vel: 0.45
-      lookahead_dist: 0.20
+      lookahead_dist: 0.25
       min_approach_linear_velocity: 0.12
       approach_velocity_scaling_dist: 0.36
 planner_server:
@@ -44,6 +45,6 @@ planner_server:
     GridBased:
       plugin: nav2_smac_planner/SmacPlanner2D
       allow_unknown: false
-      tolerance: 0.10
-      cost_travel_multiplier: 4.0
+      tolerance: 0.25
+      cost_travel_multiplier: 2.5
       smooth_path: false
