@@ -4,8 +4,28 @@ import { OctagonAlert, Camera, CircleStop, Compass, HardDriveDownload, Map, Navi
 import MapCanvas from './MapCanvas.jsx';
 import { connectRobot } from './wsClient.js';
 
-const directions = { w: 'Forward', a: 'Left', s: 'Reverse', d: 'Right' };
+const directions = { w: '前进 (W)', a: '左转 (A)', s: '后退 (S)', d: '右转 (D)' };
 const metric = n => Number.isFinite(n) ? n.toFixed(2) + ' m' : '—';
+
+const EXPLORE_STATE_ZH = {
+  IDLE: '待命',
+  STARTUP_SWEEP: '初始环视',
+  EXPLORING: '探索中',
+  GAZING: '深度补扫',
+  ALIGNING: '对准视角',
+  RETURNING: '返航中',
+  SAVING: '保存地图中',
+  COMPLETED: '建图完成',
+  STOPPED: '已停止',
+};
+
+const NAV_STATUS_ZH = {
+  IDLE: '待命',
+  NAVIGATING: '导航中',
+  SUCCEEDED: '已到达',
+  CANCELED: '已取消',
+  FAILED: '未到达',
+};
 
 function Teleop({ send, enabled }) {
   const held = useRef(new Set());
@@ -53,10 +73,10 @@ function Teleop({ send, enabled }) {
     };
   }, [enabled]);
   return <section className="drive">
-    <div><h2><Gamepad2/>Manual drive</h2><p>Hold to move</p>
+    <div><h2><Gamepad2/>手动遥控</h2><p>按住 WASD 或按钮移动</p>
       <small>{speed.vx.toFixed(2)} m/s · {speed.wz.toFixed(2)} rad/s</small>
       <div><button className="speed-btn" type="button" onClick={() => setFast(v => !v)}>
-        {fast ? 'Fast (0.45)' : 'Slow (0.25)'}
+        {fast ? '高速挡 (0.45)' : '低速挡 (0.25)'}
       </button></div></div>
     <div className="pad">{Object.entries(directions).map(([key,label]) =>
       <button key={key} title={label} aria-label={label} disabled={!enabled} aria-pressed={pressed.includes(key)}
@@ -129,54 +149,60 @@ export default function App() {
     command(kind === 'navigate' ? 'goal' : 'initialpose', {x, y, yaw});
     setTool('navigate');
   }
+  const exploreLabel = EXPLORE_STATE_ZH[explore.state] || explore.state || '阶段一';
+  const navLabel = ready && !mapping ? (NAV_STATUS_ZH[nav.status] || nav.status || '待命') : '阶段二';
+  const hintText = selected === 'pan'
+    ? '按住拖动可平移地图 · 滚轮缩放'
+    : (selected === 'initialpose' ? '在地图上点击/拖拽箭头校准小车初始位姿' : '在地图上点击或拖拽箭头设定导航目标点与朝向');
+
   return <main>
     <header>
-      <div className="brand"><Compass size={28}/> WHEELTEC <span>mini_4wd</span></div>
-      <div className={ready ? 'connected' : ''}>{ready ? <Wifi size={17}/> : <WifiOff size={17}/>}
-        {ready ? (mapping ? 'Mapping' : 'Localization') : 'Reconnecting'}</div>
+      <div className="brand"><Compass size={28}/> WHEELTEC <span>mini_4wd 智能控制台</span></div>
+      <div className={ready ? 'connected' : ''}>{ready ? <Wifi size={18}/> : <WifiOff size={18}/>}
+        {ready ? (mapping ? '阶段一：自主建图模式' : '阶段二：定位导航模式') : '正在连接小车…'}</div>
       <button className="estop" aria-pressed={!!t?.estop} onClick={toggleStop} disabled={!ready}>
-        <OctagonAlert size={20}/>{t?.estop ? 'Release E-STOP' : 'E-STOP'} <kbd>Space</kbd>
+        <OctagonAlert size={20}/>{t?.estop ? '解除急停' : '紧急停车'} <kbd>空格键</kbd>
       </button>
     </header>
     <div className="workspace">
       <div className="viewport">
         <MapCanvas map={map} telemetry={t} tool={selected} onTool={setTool} onTarget={target} />
-        {camera && <div className="pip"><div>Astra RGB<button onClick={toggleCamera} aria-label="Close camera"><X size={16}/></button></div>
-          {cameraUrl ? <img src={cameraUrl} alt="Astra live view"/> : <p>Waiting for camera…</p>}</div>}
+        {camera && <div className="pip"><div>Astra 实时彩色画面<button onClick={toggleCamera} aria-label="关闭相机"><X size={17}/></button></div>
+          {cameraUrl ? <img src={cameraUrl} alt="Astra 实时画面"/> : <p>等待相机画面传输…</p>}</div>}
         <footer><span>X <b>{metric(t?.pose?.[0])}</b></span><span>Y <b>{metric(t?.pose?.[1])}</b></span>
-          <span>Yaw <b>{t?.pose ? Math.round(t.pose[2]*180/Math.PI)+'°' : '—'}</b></span>
-          <span className="hint">{selected === 'pan' ? 'Drag to pan' : 'Drag to set position and heading'}</span></footer>
+          <span>朝向 <b>{t?.pose ? Math.round(t.pose[2]*180/Math.PI)+'°' : '—'}</b></span>
+          <span className="hint">{hintText}</span></footer>
       </div>
       <aside>
         <section className={ready && mapping ? 'active' : ''}>
-          <h2><Map/>Auto-map <label>{explore.state || 'Stage 1'}</label></h2>
-          <div className="row">Astra coverage <b>{mapping ? coverage+'%' : '—'}</b></div>
+          <h2><Map/>自主探索建图 <label>{exploreLabel}</label></h2>
+          <div className="row">深度相机盲区补扫率 <b>{mapping ? coverage+'%' : '—'}</b></div>
           <progress max="100" value={coverage}/>
-          <div className="row"><span>Frontiers <b>{explore.frontier_count ?? '—'}</b></span><span>Gaze sweeps <b>{explore.gaze_count ?? '—'}</b></span></div>
-          <div className="actions"><button className="accent" disabled={!enabled || !mapping} onClick={() => command('explore',{action:'start'})}><ScanLine size={16}/>Start auto-map</button>
-            <button disabled={!ready || !mapping} onClick={() => command('explore',{action:'stop'})}>Stop</button>
-            <button title="Save map" aria-label="Save map" disabled={!ready || !mapping} onClick={() => command('explore',{action:'save_map'})}><Save size={16}/></button></div>
-          {ready && t?.can_switch_mode && !mapping && <button className="save-map" onClick={() => command('switch_mode', {mode: 'mapping'})}>Switch to Stage 1 Mapping</button>}
-          {explore.saved_prefix && <p>Saved: {explore.saved_prefix}</p>}
+          <div className="row"><span>待探边界 <b>{explore.frontier_count ?? '—'}</b></span><span>主动凝视 <b>{explore.gaze_count ?? '—'}</b></span></div>
+          <div className="actions"><button className="accent" disabled={!enabled || !mapping} onClick={() => command('explore',{action:'start'})}><ScanLine size={17}/>开始全自动建图</button>
+            <button disabled={!ready || !mapping} onClick={() => command('explore',{action:'stop'})}>停止</button>
+            <button title="保存当前地图" aria-label="保存当前地图" disabled={!ready || !mapping} onClick={() => command('explore',{action:'save_map'})}><Save size={17}/>保存</button></div>
+          {ready && t?.can_switch_mode && !mapping && <button className="save-map" onClick={() => command('switch_mode', {mode: 'mapping'})}>切换至阶段一：重新建图</button>}
+          {explore.saved_prefix && <p>已存地图：{explore.saved_prefix}</p>}
         </section>
         <section className={ready && !mapping ? 'active' : ''}>
-          <h2><Navigation/>Navigate <label>{ready && !mapping ? nav.status : 'Stage 2'}</label></h2>
-          <div className="row">Distance remaining <b>{nav.status === 'NAVIGATING' ? metric(nav.distance_remaining) : '—'}</b></div>
-          <button disabled={!ready || nav.status !== 'NAVIGATING'} onClick={() => command('cancel')}><CircleStop size={16}/>Cancel goal</button>
+          <h2><Navigation/>定点导航与地图库 <label>{navLabel}</label></h2>
+          <div className="row">距目标剩余距离 <b>{nav.status === 'NAVIGATING' ? metric(nav.distance_remaining) : '—'}</b></div>
+          <button disabled={!ready || nav.status !== 'NAVIGATING'} onClick={() => command('cancel')}><CircleStop size={17}/>取消当前导航</button>
           {maps.length > 0 && <div className="map-list">{maps.slice(-4).reverse().map(name => {
             const active = !mapping && t?.active_map === name;
             return <div className="map-item" key={name}><span>{name}</span>
               {t?.can_switch_mode && <button className={active ? 'active' : ''} disabled={!ready}
                 onClick={() => command('switch_mode', {mode: 'localization', map_name: name})}>
-                {active ? 'Active' : 'Navigate'}
+                {active ? '当前使用中' : '载入并导航'}
               </button>}</div>;
           })}</div>}
         </section>
         <Teleop send={send} enabled={enabled}/>
-        <section>
-          <button onClick={toggleCamera} disabled={!ready} aria-pressed={camera}><Camera size={17}/>Camera <span className="switch"/></button>
-          <button onClick={() => command('snapshot')} disabled={!ready}><HardDriveDownload size={17}/>Save flight snapshot</button>
-          <small>Last 60 s · {t?.recorder?.samples ?? 0} samples</small>
+        <section className="utility-actions">
+          <button onClick={toggleCamera} disabled={!ready} aria-pressed={camera}><Camera size={18}/>{camera ? '关闭相机画面' : '开启相机画面'} <span className="switch"/></button>
+          <button onClick={() => command('snapshot')} disabled={!ready}><HardDriveDownload size={18}/>导出飞行记录快照</button>
+          <small>最近 60 秒黑匣子 · 已缓存 {t?.recorder?.samples ?? 0} 帧</small>
         </section>
       </aside>
     </div>

@@ -28,7 +28,8 @@ export function connectRobot(onUpdate) {
       if (typeof data === 'string') {
         const msg = JSON.parse(data);
         if (msg.error || msg.snapshot || msg.switched) {
-          const text = msg.error || (msg.snapshot ? 'Saved ' + msg.snapshot : 'Switched to ' + msg.switched.mode);
+          const modeLabel = msg.switched?.mode === 'mapping' ? '建图模式' : '定位导航模式';
+          const text = msg.error || (msg.snapshot ? '已保存飞行快照：' + msg.snapshot : '已切换至' + modeLabel);
           onUpdate({ notice: text });
         } else onUpdate({ telemetry: msg });
         return;

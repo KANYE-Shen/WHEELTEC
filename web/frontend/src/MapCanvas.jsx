@@ -182,34 +182,34 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
     setPreview(null);
   };
   const names = [
-    ['navigate', Navigation, 'Navigate'],
-    ['initialpose', LocateFixed, 'Initial pose'],
-    ['pan', Move, 'Pan map']
+    ['navigate', Navigation, '点选导航'],
+    ['initialpose', LocateFixed, '初始位姿'],
+    ['pan', Move, '平移地图']
   ];
 
-  return <section className="map-shell" aria-label="Robot map">
+  return <section className="map-shell" aria-label="机器人栅格地图">
     <div className="map-tools">
-      <div className="toolset" role="group" aria-label="Map interaction mode">
+      <div className="toolset" role="group" aria-label="地图交互模式">
         {names.map(([name, Icon, label]) => <button key={name} className={tool === name ? 'tool active' : 'tool'}
           onClick={() => onTool(name)} aria-label={label} aria-pressed={tool === name} title={label}>
-          <Icon size={16} /><span>{label}</span>
+          <Icon size={17} /><span>{label}</span>
         </button>)}
       </div>
       <div className="map-actions">
-        {telemetry?.nav?.status === 'NAVIGATING' && <span className="live-route"><ScanEye size={14} /> Path live</span>}
-        <button className="icon-button" aria-label="Zoom out" title="Zoom out" onClick={() => zoom(.8)}><ZoomOut size={17} /></button>
-        <button className="icon-button" aria-label="Zoom in" title="Zoom in" onClick={() => zoom(1.25)}><ZoomIn size={17} /></button>
-        <button className="icon-button" aria-label="Fit map" title="Fit map" onClick={fit}><Crosshair size={17} /></button>
+        {telemetry?.nav?.status === 'NAVIGATING' && <span className="live-route"><ScanEye size={15} /> 实时路径规划中</span>}
+        <button className="icon-button" aria-label="缩小地图" title="缩小地图" onClick={() => zoom(.8)}><ZoomOut size={18} /></button>
+        <button className="icon-button" aria-label="放大地图" title="放大地图" onClick={() => zoom(1.25)}><ZoomIn size={18} /></button>
+        <button className="icon-button" aria-label="适配窗口" title="适配窗口" onClick={fit}><Crosshair size={18} /></button>
       </div>
     </div>
     <div className="map-stage">
       <canvas ref={canvasRef} onPointerDown={pointerDown} onPointerMove={pointerMove}
         onPointerUp={pointerUp} onPointerCancel={pointerUp} onWheel={event => {
           event.preventDefault(); zoom(event.deltaY < 0 ? 1.12 : .89);
-        }} aria-label="Occupancy map canvas" />
-      {!map?.bitmap && <div className="map-empty"><div className="map-empty-mark"><Crosshair size={22} /></div>
-        <strong>Waiting for map</strong><span>Connect to the robot to load its current map.</span></div>}
-      {map?.bitmap && <div className="map-coordinate">{map.width} × {map.height} cells <i /> {map.resolution.toFixed(2)} m / cell</div>}
+        }} aria-label="占用栅格地图画布" />
+      {!map?.bitmap && <div className="map-empty"><div className="map-empty-mark"><Crosshair size={24} /></div>
+        <strong>等待地图数据…</strong><span>连接小车后自动加载当前实时地图</span></div>}
+      {map?.bitmap && <div className="map-coordinate">{map.width} × {map.height} 格 <i /> {map.resolution.toFixed(2)} m/格</div>}
     </div>
   </section>;
 }
