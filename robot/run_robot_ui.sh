@@ -8,6 +8,10 @@ ROBOT_WS="${ROBOT_WS:-$HOME/wheeltec_v2_ws}"
 
 mkdir -p "$MAP_DIR"
 
+# Ensure no leftover manual vendor launches or old web bridge occupy serial/USB/8080
+pkill -f "turn_on_wheeltec_robot|wheeltec_lidar|wheeltec_camera|lslidar_driver_node|astra_camera_node|web/backend/bridge\.py" 2>/dev/null || true
+sleep 1
+
 source /opt/ros/humble/setup.bash
 [ -f /opt/tros/humble/setup.bash ] && source /opt/tros/humble/setup.bash
 [ -f "$HOME/wheeltec_ros2/install/setup.bash" ] && source "$HOME/wheeltec_ros2/install/setup.bash"

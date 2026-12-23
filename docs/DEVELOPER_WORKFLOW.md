@@ -37,10 +37,14 @@ bash robot/deploy_rdk.sh --check-only
 ### Step 3：一键编译安装 + 开启开机自启（自动识别离线热点 / 联网模式）
 ```bash
 cd ~/WHEELTEC
+# 方式 1（无需 sudo 密码，推荐）：注册用户级开机自启（crontab @reboot + XFCE 桌面自启）并立即后台启动
+bash robot/deploy_rdk.sh --install-user-autostart
+# 方式 2（有 sudo 密码可选）：注册系统级 systemd 服务 wheeltec-web.service
 bash robot/deploy_rdk.sh --install-service
 ```
-- **联网模式**：自动安装 `ros-humble-twist-mux` 与 `ros-humble-spatio-temporal-voxel-layer` 及 Python 依赖、编译 `src/` 并启动 `wheeltec-web.service`。
-- **纯离线热点模式（小车未连外网）**：自动跳过 `apt-get`（不会卡 DNS 或被系统后台 `apt-daily` 锁死），自动启用内置 `nav2_costmap_2d::ObstacleLayer` 持久化层与 `robot/scripts/twist_mux_fallback.py`，离线编译 `~/wheeltec_v2_ws` 并注册启动 `wheeltec-web.service`。
+- **联网模式**：自动安装 `ros-humble-twist-mux` 与 `ros-humble-spatio-temporal-voxel-layer` 及 Python 依赖、编译 `src/` 并启动服务。
+- **纯离线热点模式（小车未连外网）**：自动跳过 `apt-get`（不会卡 DNS 或被系统后台 `apt-daily` 锁死），自动启用内置 `nav2_costmap_2d::ObstacleLayer` 持久化层与 `robot/scripts/twist_mux_fallback.py`，离线编译 `~/wheeltec_v2_ws` 并启动 Web 控制台。
+- **注意浏览器地址区分**：连接实车热点控制真机请访问 **`http://192.168.0.100:8080`**；在自己电脑跑 WSL2 本地仿真时才访问 `http://localhost:8080`。
 
 ---
 

@@ -18,7 +18,6 @@ CFG = ROBOT / 'config'
 SCRIPTS = ROBOT / 'scripts'
 NAV = str(CFG / 'nav2_rdk.yaml')
 IPC = [{'use_intra_process_comms': True}]
-TROS_BODY_LAUNCH = Path('/opt/tros/humble/share/mono2d_body_detection/launch/mono2d_body_detection_without_camera.launch.py')
 
 
 def generate_launch_description():
@@ -98,18 +97,35 @@ def stack(context):
         actions.append(IncludeLaunchDescription(
             AnyLaunchDescriptionSource(str(astra_share / 'astra_pro.launch.xml')),
             launch_arguments={
-                'depth_width': '320', 'depth_height': '240', 'depth_fps': '15',
-                'color_width': '640', 'color_height': '480', 'color_fps': '15',
+                'depth_width': '320', 'depth_height': '240', 'depth_fps': '30',
+                'color_width': '640', 'color_height': '480', 'color_fps': '30',
                 'uvc_camera_format': 'mjpeg', 'uvc_product_id': '0x0501',
                 'enable_ir': 'false', 'enable_point_cloud': 'false',
             }.items(),
         ))
 
     if bpu:
-        if TROS_BODY_LAUNCH.is_file():
-            actions.append(IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(TROS_BODY_LAUNCH)),
-                launch_arguments={'image_topic': '/camera/color/image_raw'}.items(),
+        if _has_pkg('mono2d_body_detection') and _has_pkg('hobot_codec'):
+            if _has_pkg('hobot_shm'):
+                shm_launch = Path(get_package_share_directory('hobot_shm')) / 'launch/hobot_shm.launch.py'
+                if shm_launch.is_file():
+                    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(shm_launch))))
+            actions.append(Node(
+                package='hobot_codec', executable='hobot_codec_republish', name='hobot_codec_bpu_nv12',
+                parameters=[{
+                    'channel': 1, 'in_mode': 'ros', 'in_format': 'rgb8',
+                    'out_mode': 'shared_mem', 'out_format': 'nv12',
+                    'sub_topic': '/camera/color/image_raw', 'pub_topic': '/hbmem_img',
+                    'input_framerate': 30, 'output_framerate': 15, 'dump_output': False,
+                }],
+                arguments=['--ros-args', '--log-level', 'error'],
+            ))
+            actions.append(ExecuteProcess(
+                cmd=['/opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection',
+                     '--ros-args', '-p', 'ai_msg_pub_topic_name:=/hobot_mono2d_body_detection',
+                     '--log-level', 'warn'],
+                cwd='/home/wheeltec',
+                output='screen',
             ))
         actions.append(ExecuteProcess(cmd=['python3', str(SCRIPTS / 'bpu_person_bridge.py')], output='screen'))
 
