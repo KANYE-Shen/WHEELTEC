@@ -16,7 +16,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import pytest
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from std_srvs.srv import Trigger
 
 from .bridge import Bridge, RosBridge, create_app
@@ -150,6 +150,25 @@ def test_camera_is_lazy_and_rate_limited(tmp_path):
         assert bridge.camera_clients == 0
         bridge.camera(image)
         assert encode.call_count == 1
+
+
+def test_compressed_camera_passthrough_skips_raw_reencode(tmp_path):
+    bridge = app_bridge('mapping', tmp_path)
+    raw = Image(width=16, height=8, step=48, encoding='rgb8', data=bytes([0, 255, 0])*128)
+    jpeg_bytes = b'\xff\xd8\xff\xe0\x00\x10JFIF\xff\xd9'
+    comp = CompressedImage(format='rgb8; jpeg compressed bgr8', data=jpeg_bytes)
+    with patch.object(cv2, 'imencode', wraps=cv2.imencode) as encode:
+        with TestClient(create_app(bridge, tmp_path/'dist')) as client:
+            with client.websocket_connect('/ws') as ws:
+                telemetry(ws)
+                ws.send_json({'type': 'camera', 'enabled': True})
+                assert telemetry(ws)['mode'] == 'mapping'
+                bridge.camera_compressed(comp)
+                bridge.last_camera_encode -= .2
+                bridge.camera(raw)
+                encode.assert_not_called()
+                telemetry(ws)
+                assert ws.receive_bytes() == b'\x02' + jpeg_bytes
 
 
 def test_commands_and_stop(tmp_path):

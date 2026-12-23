@@ -35,7 +35,7 @@ if command -v lsusb >/dev/null 2>&1; then
   BUS1_COUNT=$(lsusb | grep -c "Bus 001" || true)
   echo "  [INFO] USB Bus 001 device count: $BUS1_COUNT (Astra configured for 320x240@15Hz MJPEG to fit USB 2.0)"
 fi
-ACTIVE_ROS=$(pgrep -af "turn_on_wheeltec|lslidar|astra_camera|slam_toolbox|nav2|bridge\.py" | grep -v "deploy_rdk\.sh" || true)
+ACTIVE_ROS=$(pgrep -af "turn_on_wheeltec|lslidar|astra_camera|usb_cam_node_exe|slam_toolbox|nav2|bridge\.py" | grep -v "deploy_rdk\.sh" || true)
 if [ -n "$ACTIVE_ROS" ]; then
   echo "  [WARN] Active ROS/driver processes currently occupying hardware:"
   echo "$ACTIVE_ROS" | sed 's/^/         /'
@@ -93,7 +93,7 @@ fi
 if [ "$INSTALL_SERVICE" = true ]; then
   echo "=== 4. Stopping any leftover manual driver processes & enabling wheeltec-web.service ==="
   sudo systemctl stop wheeltec-web.service 2>/dev/null || true
-  pkill -f "turn_on_wheeltec_robot|wheeltec_lidar|wheeltec_camera|lslidar_driver_node|astra_camera_node" 2>/dev/null || true
+  pkill -f "turn_on_wheeltec_robot|wheeltec_lidar|wheeltec_camera|usb_cam_node_exe|republish_color_compressed|republish_depth_compressed|lslidar_driver_node|astra_camera_node" 2>/dev/null || true
   sleep 1
   sed "s|/home/wheeltec/WHEELTEC|$REPO_DIR|g" "$REPO_DIR/robot/systemd/wheeltec-web.service" \
     | sudo tee /etc/systemd/system/wheeltec-web.service >/dev/null

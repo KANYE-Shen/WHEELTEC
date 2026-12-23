@@ -26,7 +26,7 @@ from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
@@ -57,6 +57,7 @@ class Bridge:
         self.camera_frame = b''
         self.camera_stamp = 0.0
         self.last_camera_encode = 0.0
+        self.last_compressed_camera = 0.0
         self.clients = set()
         self.recorder = Recorder()
         self.lock = threading.Lock()
@@ -167,9 +168,23 @@ class Bridge:
                 msg.info.height, msg.info.resolution, origin.position.x, origin.position.y,
                 yaw) + png.tobytes()
 
-    def camera(self, msg):
+    def camera_compressed(self, msg):
         now = time.monotonic()
         if not self.camera_clients or now-self.last_camera_encode < .1:
+            return
+        payload = bytes(msg.data)
+        if not payload.startswith(b'\xff\xd8'):
+            return
+        with self.lock:
+            self.camera_frame = b'\x02' + payload
+            self.camera_stamp = now
+            self.last_camera_encode = now
+            self.last_compressed_camera = now
+
+    def camera(self, msg):
+        now = time.monotonic()
+        if (not self.camera_clients or now-self.last_camera_encode < .1
+                or now-self.last_compressed_camera < 1.0):
             return
         channels = 3
         raw = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)[:, :msg.width*channels]
@@ -204,19 +219,24 @@ class RosBridge(Node):
         self.create_subscription(OccupancyGrid, '/map', bridge.map, map_qos)
         self.create_subscription(String, '/explore/status', self.on_explore, 10)
         self.create_subscription(NavPath, '/plan', self.on_plan, 5)
-        self.camera_sub = None
+        self.camera_subs = []
         self.camera_change = self.create_guard_condition(self.update_camera)
         self.explore_clients = {name: self.create_client(Trigger, '/explore/'+name)
                                 for name in ('start', 'stop', 'save_map')}
         self.create_timer(.1, self.tick)
 
     def update_camera(self):
-        if self.bridge.camera_clients and self.camera_sub is None:
-            self.camera_sub = self.create_subscription(Image, '/camera/color/image_raw',
-                                                        self.bridge.camera, qos_profile_sensor_data)
-        elif not self.bridge.camera_clients and self.camera_sub is not None:
-            self.destroy_subscription(self.camera_sub)
-            self.camera_sub = None
+        if self.bridge.camera_clients and not self.camera_subs:
+            self.camera_subs = [
+                self.create_subscription(CompressedImage, '/camera/color/image_raw/compressed',
+                                         self.bridge.camera_compressed, 10),
+                self.create_subscription(Image, '/camera/color/image_raw',
+                                         self.bridge.camera, qos_profile_sensor_data),
+            ]
+        elif not self.bridge.camera_clients and self.camera_subs:
+            for sub in self.camera_subs:
+                self.destroy_subscription(sub)
+            self.camera_subs = []
 
     def on_explore(self, msg):
         try:
