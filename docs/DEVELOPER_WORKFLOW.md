@@ -34,12 +34,13 @@ bash robot/deploy_rdk.sh --check-only
   cd ~/wheeltec_ros2 && colcon build --packages-select turn_on_wheeltec_robot
   ```
 
-### Step 3：一键编译安装 + 开启开机自启
+### Step 3：一键编译安装 + 开启开机自启（自动识别离线热点 / 联网模式）
 ```bash
 cd ~/WHEELTEC
 bash robot/deploy_rdk.sh --install-service
 ```
-该脚本自动完成：安装 `twist_mux` 与 `spatio_temporal_voxel_layer` → 安装 FastAPI/WebSocket 依赖 → Release 编译 `src/` 下全部 C++/Python 节点到 `~/wheeltec_v2_ws` → 注册并启动 `wheeltec-web.service`。
+- **联网模式**：自动安装 `ros-humble-twist-mux` 与 `ros-humble-spatio-temporal-voxel-layer` 及 Python 依赖、编译 `src/` 并启动 `wheeltec-web.service`。
+- **纯离线热点模式（小车未连外网）**：自动跳过 `apt-get`（不会卡 DNS 或被系统后台 `apt-daily` 锁死），自动启用内置 `nav2_costmap_2d::ObstacleLayer` 持久化层与 `robot/scripts/twist_mux_fallback.py`，离线编译 `~/wheeltec_v2_ws` 并注册启动 `wheeltec-web.service`。
 
 ---
 
