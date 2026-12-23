@@ -23,4 +23,5 @@ exec python3 "$REPO_DIR/web/backend/bridge.py" \
   --port "$PORT" \
   --mode mapping \
   --map-dir "$MAP_DIR" \
+  --compressed-camera \
   --stack-cmd "$REPO_DIR/robot/scripts/stack_runner.sh"

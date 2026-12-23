@@ -115,7 +115,7 @@ def stack(context):
                 arguments=['raw', 'compressed'],
                 remappings=[('in', '/camera/color/image_raw'),
                             ('out/compressed', '/camera/color/image_raw/compressed')],
-                parameters=[{'format': 'jpeg', 'jpeg_quality': 75}],
+                parameters=[{'format': 'jpeg', 'jpeg_quality': 60}],
             ))
             actions.append(Node(
                 package='hobot_codec', executable='hobot_codec_republish', name='hobot_codec_bpu_nv12',

@@ -202,7 +202,7 @@ class Bridge:
 
 
 class RosBridge(Node):
-    def __init__(self, bridge):
+    def __init__(self, bridge, compressed_only=False):
         super().__init__('wheeltec_web_bridge')
         self.bridge = bridge
         self.tf = Buffer()
@@ -219,24 +219,16 @@ class RosBridge(Node):
         self.create_subscription(OccupancyGrid, '/map', bridge.map, map_qos)
         self.create_subscription(String, '/explore/status', self.on_explore, 10)
         self.create_subscription(NavPath, '/plan', self.on_plan, 5)
-        self.camera_subs = []
-        self.camera_change = self.create_guard_condition(self.update_camera)
+        # Create camera subscriptions once at init to avoid FastDDS + Python GIL deadlock
+        # during dynamic create_subscription/destroy_subscription; callbacks exit in <1 us when idle.
+        self.create_subscription(CompressedImage, '/camera/color/image_raw/compressed',
+                                 bridge.camera_compressed, qos_profile_sensor_data)
+        if not compressed_only:
+            self.create_subscription(Image, '/camera/color/image_raw',
+                                     bridge.camera, qos_profile_sensor_data)
         self.explore_clients = {name: self.create_client(Trigger, '/explore/'+name)
                                 for name in ('start', 'stop', 'save_map')}
         self.create_timer(.1, self.tick)
-
-    def update_camera(self):
-        if self.bridge.camera_clients and not self.camera_subs:
-            self.camera_subs = [
-                self.create_subscription(CompressedImage, '/camera/color/image_raw/compressed',
-                                         self.bridge.camera_compressed, 10),
-                self.create_subscription(Image, '/camera/color/image_raw',
-                                         self.bridge.camera, qos_profile_sensor_data),
-            ]
-        elif not self.bridge.camera_clients and self.camera_subs:
-            for sub in self.camera_subs:
-                self.destroy_subscription(sub)
-            self.camera_subs = []
 
     def on_explore(self, msg):
         try:
@@ -453,7 +445,6 @@ def create_app(bridge, static_dir):
                                 bridge.camera_clients += 1 if enabled else -1
                                 ws.camera_enabled = enabled
                                 ws.camera_stamp = bridge.camera_stamp
-                                bridge.ros.camera_change.trigger()
                         elif kind == 'snapshot':
                             path = bridge.recorder.snapshot(bridge.map_dir)
                             await ws.send_json({'snapshot': path.name})
@@ -475,7 +466,6 @@ def create_app(bridge, static_dir):
             bridge.clients.discard(ws)
             if ws.camera_enabled:
                 bridge.camera_clients -= 1
-                bridge.ros.camera_change.trigger()
 
     if static_dir.is_dir():
         if (static_dir/'assets').is_dir():
@@ -494,6 +484,7 @@ def main():
     parser.add_argument('--map-dir', default='/tmp')
     parser.add_argument('--static-dir', default='../frontend/dist')
     parser.add_argument('--use-sim-time', action='store_true')
+    parser.add_argument('--compressed-camera', action='store_true')
     parser.add_argument('--stack-cmd', default=None)
     parser.add_argument('--active-map', default=None)
     args = parser.parse_args()
@@ -504,7 +495,7 @@ def main():
     rclpy.init(args=['--ros-args', '-p', 'use_sim_time:='+str(args.use_sim_time).lower()],
                signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
     bridge = Bridge(None, args.mode, args.map_dir, stack_cmd=args.stack_cmd, active_map=args.active_map)
-    ros = RosBridge(bridge)
+    ros = RosBridge(bridge, compressed_only=args.compressed_camera)
     bridge.ros = ros
     executor = SingleThreadedExecutor()
     executor.add_node(ros)
