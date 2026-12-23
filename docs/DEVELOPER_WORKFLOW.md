@@ -14,9 +14,9 @@
   ssh wheeltec@192.168.0.100
   git clone -b refactor/v2-clean https://github.com/KANYE-Shen/WHEELTEC.git ~/WHEELTEC
   ```
-- **方式 B（纯内网热点离线直传，在电脑 PowerShell 执行）**：
+- **方式 B（纯内网热点离线直传，在电脑 PowerShell 执行 — 自动打包 210 KB 有效代码并绕开 Windows `scp.exe` 中文路径与 `node_modules` 软链报错）**：
   ```powershell
-  scp -r D:\虚拟c盘\WHEELTEC wheeltec@192.168.0.100:~/WHEELTEC
+  powershell -ExecutionPolicy Bypass -File "D:\虚拟c盘\WHEELTEC\robot\sync_to_robot.ps1"
   ```
 
 ### Step 2：车端只读硬件体检（确认无旧进程占串口）

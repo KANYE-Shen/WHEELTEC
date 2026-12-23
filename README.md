@@ -31,12 +31,9 @@ wsl.exe -d WHEELTEC-Ubuntu-22.04 -u wheeltec -- bash -lc "bash '/mnt/d/虚拟c�
 
 ## 快速上手 2：实车一次部署 + 连热点脱离 Agent 使用（RDK X5）
 
-1. **在电脑端将仓库（含已构建的 `web/frontend/dist/`）同步到小车**：
+1. **在电脑端将仓库（仅 210 KB 有效代码 + 已构建 `web/frontend/dist/`，自动排除 `node_modules` 并绕开 Windows `scp.exe` 中文路径 bug）同步到小车**：
    ```powershell
-   # 若修改过前端，先在 Windows 执行一次构建
-   cd D:\虚拟c盘\WHEELTEC\web\frontend; npm run build
-   # 同步到小车（以 192.168.0.100 为例）
-   scp -r D:\虚拟c盘\WHEELTEC wheeltec@192.168.0.100:~/WHEELTEC
+   powershell -ExecutionPolicy Bypass -File "D:\虚拟c盘\WHEELTEC\robot\sync_to_robot.ps1"
    ```
 2. **SSH 登录小车执行一次安装与开机自启配置**（先 `--check-only` 可做只读硬件体检）：
    ```bash
