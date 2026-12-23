@@ -17,12 +17,12 @@ if [ -d "$HOME/.ros/log" ]; then
   ls -1dt "$HOME/.ros/log"/* 2>/dev/null | tail -n +13 | xargs -r rm -rf -- 2>/dev/null || true
 fi
 
-export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
-
 source /opt/ros/humble/setup.bash
 [ -f /opt/tros/humble/setup.bash ] && source /opt/tros/humble/setup.bash
 [ -f "$HOME/wheeltec_ros2/install/setup.bash" ] && source "$HOME/wheeltec_ros2/install/setup.bash"
 [ -f "$ROBOT_WS/install/setup.bash" ] && source "$ROBOT_WS/install/setup.bash"
+
+export ROS_LOCALHOST_ONLY="${WHEELTEC_LOCALHOST_ONLY:-1}"
 
 exec python3 "$REPO_DIR/web/backend/bridge.py" \
   --host 0.0.0.0 \
