@@ -53,13 +53,23 @@ if [ "$(date +%Y)" -lt 2025 ] && [ -f "$REPO_DIR/.sync_utc_time" ]; then
   sudo date -u -s "$SYNC_UTC"
 fi
 
-echo "=== 2. Installing ROS 2 & Web Dependencies ==="
-sudo apt-get update -y
-sudo apt-get install -y \
-  ros-humble-twist-mux \
-  ros-humble-spatio-temporal-voxel-layer \
-  python3-pip python3-uvicorn python3-websockets python3-starlette
-python3 -m pip install --user -r "$REPO_DIR/web/backend/requirements.txt"
+echo "=== 2. Checking Network & Dependencies ==="
+if timeout 3 bash -c "</dev/tcp/mirrors.ustc.edu.cn/80" 2>/dev/null; then
+  echo "  [ONLINE] Internet reachable — installing optional apt & pip packages..."
+  sudo apt-get -o DPkg::Lock::Timeout=60 update -y
+  sudo apt-get -o DPkg::Lock::Timeout=60 install -y \
+    ros-humble-twist-mux \
+    ros-humble-spatio-temporal-voxel-layer \
+    python3-pip python3-uvicorn python3-websockets python3-starlette
+  python3 -m pip install --user -r "$REPO_DIR/web/backend/requirements.txt"
+else
+  echo "  [OFFLINE HOTSPOT MODE] No external internet — skipping apt-get (using built-in Nav2 ObstacleLayer & twist_mux fallback)"
+  if [ -d "$REPO_DIR/robot/offline_py" ]; then
+    mkdir -p "$HOME/.local/lib/python3.10/site-packages"
+    cp -rn "$REPO_DIR/robot/offline_py/"* "$HOME/.local/lib/python3.10/site-packages/" 2>/dev/null || true
+  fi
+  python3 -c "import fastapi, uvicorn, websockets, starlette; print('  [OK] Python web stack ready offline')"
+fi
 
 echo "=== 3. Building WHEELTEC v2 Workspace ($ROBOT_WS) ==="
 mkdir -p "$ROBOT_WS" "$HOME/maps"

@@ -1,7 +1,9 @@
 """RDK X5 real-robot bringup: hardware, BPU person mask, fusion, SLAM, Nav2, safety."""
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+import yaml
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
@@ -28,6 +30,49 @@ def generate_launch_description():
         DeclareLaunchArgument('explore_autostart', default_value='false', choices=['true', 'false']),
         OpaqueFunction(function=stack),
     ])
+
+
+def _has_pkg(name):
+    try:
+        get_package_share_directory(name)
+        return True
+    except PackageNotFoundError:
+        return False
+
+
+def _adapt_stvl_offline(cfg_paths):
+    """If spatio_temporal_voxel_layer is not installed (offline hotspot deploy), fall back to built-in ObstacleLayer."""
+    if _has_pkg('spatio_temporal_voxel_layer'):
+        return cfg_paths
+    adapted = []
+    for path in cfg_paths:
+        data = yaml.safe_load(Path(path).read_text())
+        changed = False
+        for scope in ('local_costmap', 'global_costmap'):
+            block = data.get(scope, {}).get(scope, {}).get('ros__parameters', {})
+            stvl = block.get('stvl_layer')
+            if isinstance(stvl, dict):
+                decay = float(stvl.get('voxel_decay', 4.0))
+                astra = dict(stvl.get('astra', {}))
+                if astra:
+                    astra.setdefault('observation_persistence', min(decay, 8.0))
+                    astra.pop('clear_after_reading', None)
+                    block['stvl_layer'] = {
+                        'plugin': 'nav2_costmap_2d::ObstacleLayer',
+                        'observation_sources': 'astra',
+                        'astra': astra,
+                    }
+                else:
+                    block['stvl_layer'] = {'observation_persistence': min(decay, 8.0)}
+                changed = True
+        if changed:
+            tmp = NamedTemporaryFile(mode='w', suffix='.yaml', prefix='nav2_offline_', delete=False)
+            yaml.safe_dump(data, tmp)
+            tmp.close()
+            adapted.append(tmp.name)
+        else:
+            adapted.append(path)
+    return adapted
 
 
 def stack(context):
@@ -118,6 +163,8 @@ def stack(context):
     else:
         configs.append(str(CFG / 'explore_rdk.yaml'))
 
+    configs = _adapt_stvl_offline(configs)
+
     components = [
         ComposableNode(
             name=name, package=package, plugin=plugin,
@@ -139,11 +186,14 @@ def stack(context):
         arguments=['--ros-args'] + [arg for cfg in configs for arg in ('--params-file', cfg)],
         composable_node_descriptions=components,
     )
-    mux = Node(
-        package='twist_mux', executable='twist_mux', name='twist_mux',
-        parameters=[str(CFG / 'twist_mux_rdk.yaml')],
-        remappings=[('cmd_vel_out', '/cmd_vel_mux')],
-    )
+    if _has_pkg('twist_mux'):
+        mux = Node(
+            package='twist_mux', executable='twist_mux', name='twist_mux',
+            parameters=[str(CFG / 'twist_mux_rdk.yaml')],
+            remappings=[('cmd_vel_out', '/cmd_vel_mux')],
+        )
+    else:
+        mux = ExecuteProcess(cmd=['python3', str(SCRIPTS / 'twist_mux_fallback.py')], output='screen')
     monitor = Node(
         package='nav2_collision_monitor', executable='collision_monitor', name='collision_monitor',
         parameters=[str(CFG / 'collision_monitor_rdk.yaml')],
