@@ -106,10 +106,6 @@ def stack(context):
 
     if bpu:
         if _has_pkg('mono2d_body_detection') and _has_pkg('hobot_codec'):
-            if _has_pkg('hobot_shm'):
-                shm_launch = Path(get_package_share_directory('hobot_shm')) / 'launch/hobot_shm.launch.py'
-                if shm_launch.is_file():
-                    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(shm_launch))))
             actions.append(Node(
                 package='image_transport', executable='republish', name='republish_color_compressed',
                 arguments=['raw', 'compressed'],
@@ -122,8 +118,8 @@ def stack(context):
                 parameters=[{
                     'channel': 1, 'in_mode': 'ros', 'in_format': 'jpeg',
                     'out_mode': 'shared_mem', 'out_format': 'nv12',
-                    'sub_topic': '/camera/color/image_raw/compressed', 'pub_topic': '/hbmem_img',
-                    'input_framerate': 30, 'output_framerate': 15, 'dump_output': False,
+                    'sub_topic': '/image_jpeg', 'pub_topic': '/hbmem_img',
+                    'input_framerate': 10, 'output_framerate': 10, 'dump_output': False,
                 }],
                 arguments=['--ros-args', '--log-level', 'error'],
             ))

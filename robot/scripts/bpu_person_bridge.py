@@ -2,6 +2,7 @@
 """Bridge RDK X5 TROS BPU person detections + Astra depth into /perception/person_boxes."""
 import json
 import math
+import time
 import numpy as np
 
 PERSON_TYPES = {'body', 'person'}
@@ -60,7 +61,7 @@ def main():
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import Image
+    from sensor_msgs.msg import CompressedImage, Image
     from std_msgs.msg import String
 
     try:
@@ -79,8 +80,14 @@ def main():
             self.min_score = float(self.declare_parameter('min_score', 0.45).value)
             self.pad_px = int(self.declare_parameter('pad_px', 6).value)
             bpu_topic = str(self.declare_parameter('bpu_topic', '/hobot_mono2d_body_detection').value)
+            self.last_jpeg = 0.0
             self.pub = self.create_publisher(String, '/perception/person_boxes', 10)
+            self.jpeg_pub = self.create_publisher(CompressedImage, '/image_jpeg', 5)
             self.create_subscription(Image, '/camera/depth/image_raw', self.on_depth, qos_profile_sensor_data)
+            self.create_subscription(
+                CompressedImage, '/camera/color/image_raw/compressed',
+                self.on_compressed, qos_profile_sensor_data,
+            )
             if PerceptionTargets is None:
                 self.get_logger().warn('ai_msgs not installed; BPU person bridge running in standby mode')
             else:
@@ -92,6 +99,17 @@ def main():
                 return
             arr = np.frombuffer(msg.data, dtype=np.uint16).reshape(msg.height, msg.step // 2)[:, :msg.width]
             self.depth_mm = arr
+
+        def on_compressed(self, msg):
+            now = time.monotonic()
+            if now - self.last_jpeg < 0.1 or not msg.data:
+                return
+            self.last_jpeg = now
+            out = CompressedImage()
+            out.header = msg.header
+            out.format = 'jpeg'
+            out.data = msg.data
+            self.jpeg_pub.publish(out)
 
         def on_targets(self, msg):
             boxes = targets_to_boxes(msg.targets, self.depth_mm, self.rgb_size, self.min_score, self.pad_px)
