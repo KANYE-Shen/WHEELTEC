@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include <std_srvs/srv/trigger.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <tf2/utils.h>
@@ -18,6 +19,8 @@ struct DepthKeyframe {
   std::vector<cv::Point2f> thin;
 };
 class PoseGraphMapFuserNode : public rclcpp::Node {
+  using Trigger = std_srvs::srv::Trigger;
+  rclcpp::Service<Trigger>::SharedPtr reset;
   tf2_ros::Buffer tf{get_clock()};
   tf2_ros::TransformListener listener{tf};
   rclcpp::Subscription<Grid>::SharedPtr maps;
@@ -250,6 +253,26 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
 
 public:
   explicit PoseGraphMapFuserNode(const rclcpp::NodeOptions &options) : Node("map_fuser", options) {
+    reset = create_service<Trigger>("/fusion/reset", [this](Trigger::Request::SharedPtr,
+                                                           Trigger::Response::SharedPtr resp) {
+      std::lock_guard lock(mtx);
+      frames.clear();
+      nodes.clear();
+      passes.clear();
+      evidence.clear();
+      parallax.clear();
+      raw.reset();
+      pending.reset();
+      pending_scan.reset();
+      latest_floor.reset();
+      floor.reset();
+      raw_scan.reset();
+      resolution = 0;
+      size = {};
+      origin = {};
+      resp->success = true;
+      resp->message = "fusion_reset";
+    });
     auto qos = rclcpp::SensorDataQoS();
     // Humble only supports intra-process delivery for volatile endpoints.
     auto latched = rclcpp::QoS(1).reliable().transient_local();

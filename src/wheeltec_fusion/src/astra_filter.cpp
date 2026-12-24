@@ -1,8 +1,11 @@
 #include "common.hpp"
+#include <std_srvs/srv/trigger.hpp>
 #include <unordered_set>
 
 namespace wheeltec_fusion {
 class AstraObstacleFilterNode : public rclcpp::Node {
+  using Trigger = std_srvs::srv::Trigger;
+  rclcpp::Service<Trigger>::SharedPtr reset_ground;
   tf2_ros::Buffer tf{get_clock()};
   tf2_ros::TransformListener listener{tf};
   std::mutex mtx;
@@ -22,7 +25,7 @@ class AstraObstacleFilterNode : public rclcpp::Node {
   rclcpp::Subscription<Image>::SharedPtr raw, masked;
   rclcpp::Publisher<Cloud>::SharedPtr live, stat;
   rclcpp::Publisher<LaserScan>::SharedPtr floor;
-  rclcpp::Publisher<Scalar>::SharedPtr tilt;
+  rclcpp::Publisher<Scalar>::SharedPtr tilt, support, drop;
   Latency latency{create_publisher<Scalar>("/fusion/astra_ms", 10)};
   void configure(const CameraInfo &info) {
     std::lock_guard lock(mtx);
@@ -46,7 +49,7 @@ class AstraObstacleFilterNode : public rclcpp::Node {
       return;
     auto start = Clock::now();
     Plane ground;
-    bool fit;
+    bool fit, report;
     {
       std::lock_guard lock(mtx);
       // Once configured, rays and origin are immutable for both image streams.
@@ -54,23 +57,43 @@ class AstraObstacleFilterNode : public rclcpp::Node {
         return;
       ground = plane;
       fit = calibrate && (!ground.valid || (!is_static && frames % 30 == 0));
+      report = !is_static && frames % 10 == 0;
       if (!is_static)
         ++frames;
     }
     cv::Mat_<Point> xyz(rays.size());
     cv::Mat1f depth(rays.size(), 0.f), height(rays.size(), 0.f);
     std::vector<Point> samples;
+    int valid = 0, inliers = 0, drops = 0;
     for (int y = 0; y < rays.rows; y++) {
       auto row = reinterpret_cast<const uint16_t *>(m.data.data() + m.step * y);
+      const bool measure = report && y >= rays.rows / 2;
       for (int x = 0; x < rays.cols; x++) {
         float z = row[x] * .001f;
-        if (z < min_z || z > max_z)
+        if (z < min_z)
+          continue;
+        // Measure against the wheel plane, not the fitted (possibly desk) plane.
+        if (measure && row[x] <= 1800) {
+          const float h = origin.z + rays(y, x).z * z;
+          ++valid;
+          inliers += std::abs(h) <= .08f;
+          drops += h < -.15f;
+        }
+        if (z > max_z)
           continue;
         depth(y, x) = z;
         Point p = xyz(y, x) = origin + rays(y, x) * z;
         if (fit && y >= rays.rows / 2 && !(x % 5) && !(y % 4) && std::abs(p.z) <= .12f)
           samples.push_back(p);
       }
+    }
+    if (report) {
+      // A blind frame supplies neither floor nor drop evidence.
+      Scalar value;
+      value.data = valid ? double(inliers) / valid : 0.;
+      support->publish(value);
+      value.data = valid ? double(drops) / valid : 0.;
+      drop->publish(value);
     }
     if (fit) {
       bool updated;
@@ -157,6 +180,16 @@ public:
     stat = create_publisher<Cloud>("/fusion/static_points", 10);
     floor = create_publisher<LaserScan>("/fusion/floor_ranges", qos);
     tilt = create_publisher<Scalar>("/fusion/ground_pitch_deg", 10);
+    support = create_publisher<Scalar>("/fusion/ground_inlier_ratio", 10);
+    drop = create_publisher<Scalar>("/fusion/floor_drop_ratio", 10);
+    reset_ground = create_service<Trigger>(
+        "/fusion/reset_ground", [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr resp) {
+          std::lock_guard lock(mtx);
+          plane = Plane{};
+          frames = 0;
+          resp->success = true;
+          resp->message = "ground_reset";
+        });
     camera = create_subscription<CameraInfo>("/camera/depth/camera_info", qos,
                                              [this](const CameraInfo &m) { configure(m); });
     raw = create_subscription<Image>("/camera/depth/image_raw", qos,

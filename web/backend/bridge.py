@@ -31,8 +31,8 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.logging import LoggingSeverity
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import CompressedImage, Image, LaserScan
-from std_msgs.msg import Bool, Float32, String
+from sensor_msgs.msg import CompressedImage, Image, Imu, LaserScan
+from std_msgs.msg import Bool, Float32, Float64, String
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
@@ -64,6 +64,13 @@ EXPLORE_STATES = {
     'IDLE': '等待开始探索', 'STARTUP_SWEEP': '初始环视', 'EXPLORING': '自主探索中',
     'GAZING': '凝视观察', 'ALIGNING': '调整朝向', 'RETURNING': '返回起点',
     'SAVING': '正在保存地图', 'COMPLETED': '建图完成', 'STOPPED': '探索已停止',
+}
+ACTIVE_EXPLORATION = {'STARTUP_SWEEP', 'EXPLORING', 'GAZING', 'ALIGNING', 'RECOVERING', 'RETURNING'}
+SURFACE_WARNINGS = {
+    'airborne': '检测到小车被搬动/倾斜',
+    'desk_edge': '疑似位于桌面/台阶边缘（前方地面落差 >15cm），请移至平地再启动运动',
+    'needs_reset': '小车已被搬动，开始建图时将自动清空旧图',
+    'floor_ok': '',
 }
 ROSOUT_NODES = {'planner_server', 'controller_server', 'bt_navigator', 'collision_monitor',
                 'explorer_node', 'motion_gated_slam', 'astra_filter', 'map_fuser'}
@@ -105,6 +112,12 @@ class Bridge:
         self.diagnostics = dict(min_scan_m=None, front_clear_m=None, rear_clear_m=None,
                                 persons=0, nearest_person_m=None, battery_v=None,
                                 cmd_vx=0., cmd_wz=0., blocked_reason='')
+        self.last_imu = self.last_lift = -math.inf
+        self.stop_seq = 0
+        self.handling_state = 'floor_ok'
+        self.desk_edge = self.dirty_from_carry = False
+        self.cold_boot_unmapped = mode == 'mapping' and not use_sim_time
+        self._surface_status()
         self.last_scan = -math.inf
         self.scan_geometry = None
         self.camera_clients = 0
@@ -212,6 +225,40 @@ class Bridge:
             self.logs.append(dict(id=self.log_seq, ts=round(now, 2),
                                   time=time.strftime('%H:%M:%S', time.localtime(now)),
                                   level=level, tag=tag, msg=msg))
+
+    def _surface_status(self):
+        status = ('airborne' if self.handling_state == 'airborne' else
+                  'desk_edge' if self.desk_edge else 'needs_reset' if self.dirty_from_carry else 'floor_ok')
+        self.diagnostics.update(surface_status=status, surface_warning=SURFACE_WARNINGS[status])
+
+    def floor_drop(self, msg):
+        with self.lock:
+            self.desk_edge = msg.data > .18
+            self._surface_status()
+
+    def imu(self, msg):
+        now = time.monotonic()
+        if now - self.last_imu < .1:
+            return
+        self.last_imu = now
+        a, w = msg.linear_acceleration, msg.angular_velocity
+        norm = math.hypot(a.x, a.y, a.z)
+        gravity = norm / 9.80665 if norm > 3. else norm
+        tilt = math.degrees(math.acos(min(1., abs(a.z) / max(norm, .001))))
+        carried = tilt > 16. or abs(gravity - 1.) > .22 or math.hypot(w.x, w.y) > .65
+        with self.lock:
+            lifted = carried and self.handling_state != 'airborne'
+            self.handling_state = 'airborne' if carried else 'floor_ok'
+            if lifted:
+                self.last_lift = now
+                if self.mode == 'mapping' and (self.map_rev or not self.cold_boot_unmapped):
+                    self.dirty_from_carry = True
+            self._surface_status()
+            active = self.explore.get('state') in ACTIVE_EXPLORATION
+        if lifted and active:
+            self.ros.teleop_pub.publish(Twist())
+            self.ros.explore_clients['stop'].call_async(Trigger.Request())
+            self.add_log('warn', '安全', '检测到小车被人工拿起/大幅倾斜，已自动暂停建图防止空中废图重叠；落地放稳后请点「清空地图重绘」或直接开始建图')
 
     def scan(self, msg):
         now = time.monotonic()
@@ -368,6 +415,9 @@ class Bridge:
             self.last_odom_or_tf_rx = self.last_bpu_rx = self._preflight_at = -math.inf
             self.plan, self.explore = [], {}
             self.map_signature, self.map_frame = None, b''
+            self.cold_boot_unmapped = self.mode == 'mapping' and not self.use_sim_time
+            self.dirty_from_carry = self.desk_edge = False
+            self._surface_status()
 
     def self_heal(self, client_ms=None):
         if not self.stack_cmd:
@@ -411,7 +461,55 @@ class Bridge:
             self.add_log('info', '系统', '切换至定位导航模式' if mode == 'localization' else '切换至建图模式')
             return {'ok': True, 'mode': self.mode, 'active_map': self.active_map}
 
+    def motion_command(self, kind, data):
+        with self.stack_operation():
+            self.ros.command(kind, data)
+
+    def reset_map(self):
+        # Run on the web worker, never the ROS executor that delivers the response.
+        with self.stack_operation():
+            if self.mode != 'mapping':
+                raise ValueError('reset_map requires mapping mode')
+            last_lift = self.last_lift
+            if self.handling_state == 'airborne':
+                raise RuntimeError('请先将小车放稳')
+            if self.telemetry['nav']['status'] == 'NAVIGATING':
+                self.ros.command('cancel', {})
+            self.ros.teleop_pub.publish(Twist())
+            client = self.ros.explore_clients['reset_map']
+            if not client.service_is_ready():
+                raise RuntimeError('/explore/reset_map is not ready')
+            done = threading.Event()
+            future = client.call_async(Trigger.Request())
+            future.add_done_callback(lambda _: done.set())
+            if not done.wait(.3):
+                future.cancel()
+                raise RuntimeError('清空地图超时，请检查建图服务')
+            result = future.result()
+            if not result.success:
+                raise RuntimeError(result.message or '清空地图失败')
+            with self.lock:
+                self.map_signature, self.map_frame, self.plan = None, b'', []
+                self.last_map_rx = -math.inf
+                self.cold_boot_unmapped = False
+                self.dirty_from_carry = self.last_lift != last_lift
+                self._surface_status()
+            self.add_log('recovery', '建图', '已彻底清空历史栅格、深度关键帧与里程计漂移，当前地面原点已归零重绘')
+            return {'ok': True}
+
+    def prepare_motion(self, *, exploring=False):
+        if self.handling_state == 'airborne':
+            raise RuntimeError('请先将小车放稳')
+        if self.cold_boot_unmapped or (exploring and self.dirty_from_carry):
+            # A stop from another console during reset supersedes this motion request.
+            before = self.stop_seq
+            self.reset_map()
+            return before == self.stop_seq and not self.estop and not self.dirty_from_carry
+        return True
+
     def map(self, msg):
+        if len(msg.data) <= 1:  # SLAM replaces its latched map with a blank on reset.
+            return
         self.last_map_rx = time.monotonic()
         data = np.asarray(msg.data, dtype=np.int8).reshape(msg.info.height, msg.info.width)
         origin = msg.info.origin
@@ -427,6 +525,7 @@ class Bridge:
             ok, png = cv2.imencode('.png', image)
             if not ok:
                 return
+            self.cold_boot_unmapped = False
             self.map_rev += 1
             self.map_signature = signature
             self.map_frame = struct.pack('<BIIIffff', 1, self.map_rev, msg.info.width,
@@ -487,6 +586,8 @@ class RosBridge(Node):
         self.create_subscription(Log, '/rosout', self.on_rosout,
                                  QoSProfile(depth=30, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.create_subscription(LaserScan, '/scan', bridge.scan, qos_profile_sensor_data)
+        self.create_subscription(Imu, '/imu/data_raw', bridge.imu, qos_profile_sensor_data)
+        self.create_subscription(Float64, '/fusion/floor_drop_ratio', bridge.floor_drop, 5)
         self.create_subscription(String, '/perception/person_boxes', self.on_persons, 5)
         self.create_subscription(Twist, '/cmd_vel', self.on_cmd_vel, 5)
         self.create_subscription(Float32, '/PowerVoltage', self.on_voltage, 5)
@@ -499,7 +600,7 @@ class RosBridge(Node):
             self.create_subscription(Image, '/camera/color/image_raw',
                                      bridge.camera, qos_profile_sensor_data)
         self.explore_clients = {name: self.create_client(Trigger, '/explore/'+name)
-                                for name in ('start', 'stop', 'save_map')}
+                                for name in ('start', 'stop', 'save_map', 'reset_map')}
         self.create_timer(.1, self.tick)
         self.create_timer(1., self.check_nav_ready)
 
@@ -621,6 +722,8 @@ class RosBridge(Node):
 
     def command(self, kind, data):
         b = self.bridge
+        if kind == 'reset_map':
+            return b.reset_map()
         if kind == 'goal':
             if b.estop:
                 raise ValueError('E-Stop is engaged')
@@ -662,6 +765,8 @@ class RosBridge(Node):
             msg = Twist()
             msg.linear.x = max(-.65, min(.65, self.number(data, 'vx')))
             msg.angular.z = max(-1.50, min(1.50, self.number(data, 'wz')))
+            if (msg.linear.x or msg.angular.z) and b.mode == 'mapping' and not b.prepare_motion():
+                return
             self.teleop_pub.publish(msg)
         elif kind == 'estop':
             engaged = data.get('engaged')
@@ -669,6 +774,7 @@ class RosBridge(Node):
                 raise ValueError('engaged must be boolean')
             b.estop = engaged
             if engaged:
+                b.stop_seq += 1
                 # A mux lock blocks new commands; it does not brake the last Twist.
                 self.teleop_pub.publish(Twist())
             self.estop_pub.publish(Bool(data=engaged))
@@ -681,13 +787,17 @@ class RosBridge(Node):
             action = data.get('action')
             if action == 'save':
                 action = 'save_map'
-            if b.mode != 'mapping' or action not in self.explore_clients:
+            if b.mode != 'mapping' or action not in ('start', 'stop', 'save_map'):
                 raise ValueError('invalid explore action for mode')
             if action == 'start' and b.estop:
                 raise ValueError('E-Stop is engaged')
             client = self.explore_clients[action]
             if not client.service_is_ready():
                 raise ValueError(f'/explore/{action} is not ready')
+            if action == 'stop':
+                b.stop_seq += 1
+            if action == 'start' and not b.prepare_motion(exploring=True):
+                return
             client.call_async(Trigger.Request())
             b.add_log('info', '探索', {'start': '开始全自动建图', 'stop': '停止自主建图',
                                      'save_map': '保存地图'}[action])
@@ -771,6 +881,13 @@ def create_app(bridge, static_dir):
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post('/api/reset_map')
+    def reset_map():
+        try:
+            return bridge.reset_map()
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post('/api/mode')
     def set_mode(data: dict):
         try:
@@ -835,9 +952,11 @@ def create_app(bridge, static_dir):
                             bridge.sync_clock(data.get('client_ms'))
                         elif kind == 'self_heal':
                             await asyncio.to_thread(bridge.self_heal, data.get('client_ms'))
+                        elif (kind == 'reset_map' or (kind == 'explore' and data.get('action') == 'start')
+                              or (kind == 'teleop' and bridge.cold_boot_unmapped)):
+                            await asyncio.to_thread(bridge.motion_command, kind, data)
                         elif kind in ('goal', 'teleop') or (kind == 'explore' and data.get('action') != 'stop'):
-                            with bridge.stack_operation():
-                                bridge.ros.command(kind, data)
+                            bridge.motion_command(kind, data)
                         elif kind == 'switch_mode':
                             await asyncio.to_thread(
                                 bridge.switch_mode, data.get('mode'), data.get('map_name'))

@@ -4,16 +4,19 @@ from math import atan2, cos, hypot, pi, remainder, sin
 
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, Twist
 from nav2_msgs.action import BackUp, NavigateToPose, Spin
 from nav2_msgs.srv import ClearEntireCostmap, SaveMap
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import rclpy
 from rclpy.action import ActionClient
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.clock import Clock, ClockType
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from robot_localization.srv import SetPose
 from sensor_msgs.msg import LaserScan, PointCloud2
 from slam_toolbox.srv import SerializePoseGraph
 from std_msgs.msg import Bool, Float64, String
@@ -31,6 +34,7 @@ def yaw(q):
 class Explorer(Node):
     grid = None
     recovery_level = 0
+    resetting = False
 
     def __init__(self):
         super().__init__('explorer_node')
@@ -52,6 +56,12 @@ class Explorer(Node):
         self.nav_tree = get_package_share_directory('nav2_bt_navigator') + '/behavior_trees/' + tree
         self.clearers = [self.create_client(ClearEntireCostmap, f'/{name}_costmap/clear_entirely_{name}_costmap')
                          for name in ('global', 'local')]
+        self.reset_ground = self.create_client(Trigger, '/fusion/reset_ground')
+        self.reset_fusion = self.create_client(Trigger, '/fusion/reset')
+        self.reset_slam = self.create_client(Trigger, '/slam_toolbox/reset')
+        self.set_pose = self.create_client(SetPose, '/set_pose')
+        self.brake = self.create_publisher(Twist, '/cmd_vel_teleop', 10)
+        self.cold_boot_unmapped = not self.get_parameter('use_sim_time').value
         self.backup = ActionClient(self, BackUp, '/backup')
         self.nav = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.spin = ActionClient(self, Spin, '/spin')
@@ -71,7 +81,10 @@ class Explorer(Node):
         self.create_subscription(String, '/perception/person_boxes', self.people, 5)
         self.create_subscription(Bool, '/e_stop', self.estop,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_service(Trigger, '/explore/start', self.start)
+        # Reset awaits service replies; leave the default group free for them and E-stop.
+        commands = ReentrantCallbackGroup()
+        self.create_service(Trigger, '/explore/start', self.start, callback_group=commands)
+        self.create_service(Trigger, '/explore/reset_map', self.reset_map, callback_group=commands)
         self.create_service(Trigger, '/explore/stop', self.stop)
         self.create_service(Trigger, '/explore/save_map', self.save)
         self.state, self.reason, self.saved = 'IDLE', '', ''
@@ -84,11 +97,10 @@ class Explorer(Node):
         self.canceling = False
         self.near_until = self.dwell = self.next_plan = self.gazes = 0
         self.create_timer(.5, self.report)
-        self.create_timer(.5, self.wait_for_start)
+        self.autostart = param('autostart', False)
+        self.create_timer(.5, self.wait_for_start, callback_group=commands)
         self.create_timer(.5, self.recover)
         self.create_timer(.1, self.tick)
-        if param('autostart', False):
-            self.start(None, Trigger.Response())
 
     def now(self):
         return self.get_clock().now().nanoseconds*1e-9
@@ -101,6 +113,12 @@ class Explorer(Node):
         return t.translation.x, t.translation.y, yaw(t.rotation)
 
     def on_map(self, msg):
+        if len(msg.data) <= 1:  # Forward SLAM's reset sentinel, never plan a sweep on it.
+            self.routes.publish(msg)
+            return
+        if self.resetting:
+            return
+        self.cold_boot_unmapped = False
         m = msg.info
         p = m.origin.position
         self.grid = np.frombuffer(msg.data, np.int8).reshape(m.height, m.width)
@@ -212,8 +230,68 @@ class Explorer(Node):
         self.event = dict(level=level, tag=tag, msg=decision)
         self.report()
 
-    def start(self, _, response):
-        if not self.estopped and self.state in ('IDLE', 'COMPLETED', 'STOPPED') and not self.action:
+    async def reset_map(self, _, response):
+        if self.resetting:
+            response.message = '正在清空地图'
+            return response
+        self.autostart = False
+        self.cancel()
+        self.brake.publish(Twist())
+        self.saving = self.home = self.plan = None
+        self.recovery_level = self.gazes = 0
+        self.saved = ''
+        self.transition('IDLE', decision='正在清空地图与里程计', tag='建图')
+        self.resetting = True
+        pending = []
+        # One wall-time budget, including when the simulation clock is stopped.
+        timeout = self.create_timer(.28, lambda: [f.cancel() for f in pending if not f.done()],
+                                    clock=Clock(clock_type=ClockType.STEADY_TIME))
+        try:
+            calls = [(self.reset_ground, Trigger.Request()), (self.reset_fusion, Trigger.Request())]
+            if self.set_pose.service_is_ready():
+                req = SetPose.Request()
+                req.pose.header.frame_id = 'odom_combined'
+                req.pose.header.stamp = self.get_clock().now().to_msg()
+                req.pose.pose.pose.orientation.w = 1.
+                calls.append((self.set_pose, req))
+            calls.append((self.reset_slam, Trigger.Request()))
+            for client, _ in calls:
+                if not client.service_is_ready():
+                    raise RuntimeError(f'{client.srv_name} is not ready')
+            # Do not admit new scans until the old depth history and EKF origin are gone.
+            for client, request in calls:
+                pending.append(client.call_async(request))
+                result = await pending[-1]
+                if result is None or (isinstance(result, Trigger.Response) and not result.success):
+                    raise RuntimeError(f'{client.srv_name}: {result.message if result else "timeout"}')
+            pending = [c.call_async(ClearEntireCostmap.Request()) for c in self.clearers if c.service_is_ready()]
+            for future in pending:
+                if await future is None:
+                    raise RuntimeError('清空代价地图超时')
+            self.grid = self.map_msg = self.g = None
+            self.cover = AstraCoverage()
+            self.cold_boot_unmapped = False
+            response.success = True
+            response.message = '地图已清空，等待新的地面扫描'
+            if self.state == 'IDLE':
+                self.transition('IDLE', decision=response.message, tag='建图')
+        except RuntimeError as exc:
+            response.message = str(exc)
+            self.transition('STOPPED', decision='重绘失败：'+response.message, tag='建图')
+        finally:
+            self.destroy_timer(timeout)
+            self.resetting = False
+        return response
+
+    async def start(self, _, response):
+        self.autostart = False
+        if not self.estopped and not self.resetting and self.state in ('IDLE', 'COMPLETED', 'STOPPED') and (
+                not self.action or (self.state == 'IDLE' and self.canceling)):
+            if self.cold_boot_unmapped:
+                reset = await self.reset_map(None, Trigger.Response())
+                if not reset.success or self.estopped or self.state != 'IDLE':
+                    response.message = reset.message if not reset.success else '启动已取消'
+                    return response
             self.planner = Planner(**self.options)
             self.home = self.plan = None
             self.saved = ''
@@ -243,6 +321,7 @@ class Explorer(Node):
             self.transition('STOPPED', 'emergency stop')
 
     def stop(self, _, response):
+        self.autostart = False
         self.cancel()
         self.saving = None
         self.transition('STOPPED', 'emergency stop' if self.estopped else 'operator stop')
@@ -250,7 +329,7 @@ class Explorer(Node):
         return response
 
     def save(self, _, response):
-        if self.grid is not None and not self.saving:
+        if self.grid is not None and not self.saving and not self.resetting:
             self.cancel()
             self.transition('SAVING', 'operator save')
             response.success = True
@@ -439,8 +518,8 @@ class Explorer(Node):
             return
         self.action = self.goal_handle = None
         self.canceling = False
-        if self.state == 'EXPLORING' and self.target is None:
-            return  # canceled to yield, not a navigation failure
+        if self.state in ('IDLE', 'STARTUP_SWEEP', 'EXPLORING') and self.target is None:
+            return  # Previous goal canceled for reset or pedestrian yield.
         if self.state not in ('SAVING', 'STOPPED', 'COMPLETED'):
             self.arrive(pose, now, ok)
 
@@ -507,8 +586,11 @@ class Explorer(Node):
     def complete(self, reason):
         self.transition('SAVING' if self.auto_save else 'COMPLETED', reason)
 
-    def wait_for_start(self):
-        if self.state != 'STARTUP_SWEEP' or self.home or self.grid is None:
+    async def wait_for_start(self):
+        if self.autostart and (not self.cold_boot_unmapped or all(c.service_is_ready() for c in
+                (self.reset_ground, self.reset_fusion, self.reset_slam))):
+            await self.start(None, Trigger.Response())
+        if self.state != 'STARTUP_SWEEP' or self.action or self.home or self.grid is None:
             return
         pose = self.pose()
         if pose and self.spin.server_is_ready() and self.nav.server_is_ready():

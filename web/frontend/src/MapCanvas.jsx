@@ -22,7 +22,11 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
   }, []);
 
   useEffect(() => {
-    if (!map?.bitmap) return;
+    if (!map?.bitmap) {
+      drag.current = null;
+      setPreview(null);
+      return;
+    }
     view.current.zoom = 1;
     view.current.panX = 0;
     view.current.panY = 0;
@@ -208,7 +212,11 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
           event.preventDefault(); zoom(event.deltaY < 0 ? 1.12 : .89);
         }} aria-label="占用栅格地图画布" />
       {!map?.bitmap && <div className="map-empty"><div className="map-empty-mark"><Crosshair size={24} /></div>
-        <strong>等待地图数据…</strong><span>连接小车后自动加载当前实时地图</span></div>}
+        {telemetry?.mode === 'mapping' ? <>
+          <strong>开机默认待命，避免误扫桌面</strong>
+          <span>请将小车放到平地，再点<wbr/>「开始全自动建图」或「清空重绘」</span>
+        </> : <><strong>等待地图数据…</strong><span>连接小车后自动加载当前实时地图</span></>}
+      </div>}
       {map?.bitmap && <div className="map-coordinate">{map.width} × {map.height} 格 <i /> {map.resolution.toFixed(2)} m/格</div>}
     </div>
   </section>;

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ShieldCheck, ChevronDown, ChevronUp, Terminal, OctagonAlert, Camera, CircleStop, Compass, HardDriveDownload, Map, Navigation,
-  ScanLine, Save, Gamepad2, Wifi, WifiOff, X } from 'lucide-react';
+  RotateCcw, ScanLine, Save, Gamepad2, TriangleAlert, Wifi, WifiOff, X } from 'lucide-react';
 import MapCanvas from './MapCanvas.jsx';
 import { connectRobot } from './wsClient.js';
 
@@ -71,13 +71,25 @@ const strategies = [
   '常规探索策略', 'L1 脱困：清图 + 放宽阈值', 'L2 脱困：主动退离拐角', 'L3 激进脱困：大角切出 + 屏蔽死角',
 ];
 
-function Situation({ explore, diagnostics: d }) {
+const surfaceWarnings = {
+  desk_edge: '前方地面落差超过 15 厘米，可能靠近桌边或台阶。请移至平地再启动。',
+  airborne: '检测到小车被抬起或倾斜，请放回平地后再启动。',
+  needs_reset: '小车已被搬动。开始建图时会自动归零重绘，也可手动清空旧图。',
+};
+
+function Situation({ explore, diagnostics: d, onReset, canReset }) {
+  const surface = d?.surface_status;
   const level = Math.min(explore.recovery_level || 0, 3);
   const reason = d?.blocked_reason?.trim();
   const decision = explore.decision?.trim();
   const judgment = reason && decision && !decision.includes(reason) ? `${reason}；${decision}` : decision || reason;
   const speed = (value, unit) => Number.isFinite(value) ? `${value.toFixed(2)} ${unit}` : '—';
   return <section className="situation" aria-label="实时车况与探索策略">
+    {surface && surface !== 'floor_ok' && <div className="surface-warning" role="alert">
+      <TriangleAlert size={18} aria-hidden="true"/>
+      <span>{d.surface_warning?.trim() || surfaceWarnings[surface]}</span>
+      {surface === 'needs_reset' && <button disabled={!canReset} onClick={onReset}>立即清空旧图</button>}
+    </div>}
     <div className="readings">
       <span>前净空 <b>{metric(d?.front_clear_m)}</b></span>
       <span>最近障碍 <b>{metric(d?.min_scan_m)}</b></span>
@@ -203,6 +215,7 @@ export default function App() {
   const ready = connected && !!t;
   const mode = t?.mode;
   const mapping = t?.mode === 'mapping';
+  const canReset = ready && mapping;
   const enabled = ready && !t.estop;
   const nav = t?.nav || {};
   const explore = t?.explore || {};
@@ -212,7 +225,16 @@ export default function App() {
     const connection = connectRobot(patch => {
       if (patch.notice) return setNotice(patch.notice);
       if (patch.connected === false) setCamera(false);
-      update(old => ({ ...old, ...patch }));
+      update(old => {
+        if (patch.connected === false) return patch;
+        // Ignore a pre-reset bitmap that finished decoding after the operator cleared it.
+        if (patch.map && patch.map.revision <= old.clearedRev) return old;
+        // A normal PNG can still be decoding when its first telemetry packet arrives.
+        const revision = old.map?.revision;
+        if (patch.telemetry?.map_rev > revision && old.telemetry?.map_rev > revision)
+          return { ...old, ...patch, map: null, clearedRev: revision };
+        return { ...old, ...patch };
+      });
     });
     send.current = connection.send;
     return connection.close;
@@ -241,6 +263,13 @@ export default function App() {
     return () => clearTimeout(id);
   }, [notice]);
   const command = (type, values={}) => send.current({type, ...values});
+  function resetMap() {
+    command('reset_map');
+    update(old => ({
+      ...old, map: null,
+      clearedRev: Math.max(old.map?.revision ?? 0, old.telemetry?.map_rev ?? 0),
+    }));
+  }
   const toggleStop = () => command('estop', {engaged: !t?.estop});
   useEffect(() => {
     function space(e) {
@@ -283,7 +312,7 @@ export default function App() {
         <footer><span>X <b>{metric(t?.pose?.[0])}</b></span><span>Y <b>{metric(t?.pose?.[1])}</b></span>
           <span>朝向 <b>{t?.pose ? Math.round(t.pose[2]*180/Math.PI)+'°' : '—'}</b></span>
           <span className="hint">{hintText}</span></footer>
-        <Situation explore={explore} diagnostics={t?.diagnostics}/>
+        <Situation explore={explore} diagnostics={t?.diagnostics} onReset={resetMap} canReset={canReset}/>
         <DecisionTerminal logs={t?.logs} onClear={() => command('clear_logs')}/>
       </div>
       <aside>
@@ -292,9 +321,11 @@ export default function App() {
           <div className="row">深度相机盲区补扫率 <b>{mapping ? coverage+'%' : '—'}</b></div>
           <progress max="100" value={coverage}/>
           <div className="row"><span>待探边界 <b>{explore.frontier_count ?? '—'}</b></span><span>主动凝视 <b>{explore.gaze_count ?? '—'}</b></span></div>
-          <div className="actions"><button className="accent" disabled={!enabled || !mapping} onClick={() => command('explore',{action:'start'})}><ScanLine size={17}/>开始全自动建图</button>
+          <div className="actions mapping-actions"><button className="accent" disabled={!enabled || !mapping} onClick={() => command('explore',{action:'start'})}><ScanLine size={17}/>开始全自动建图</button>
             <button disabled={!ready || !mapping} onClick={() => command('explore',{action:'stop'})}>停止</button>
-            <button title="保存当前地图" aria-label="保存当前地图" disabled={!ready || !mapping} onClick={() => command('explore',{action:'save_map'})}><Save size={17}/>保存</button></div>
+            <button title="保存当前地图" aria-label="保存当前地图" disabled={!ready || !mapping} onClick={() => command('explore',{action:'save_map'})}><Save size={17}/>保存</button>
+            <button className="reset-map" title="清除桌面/旧残留地图并将当前地面位置设为新原点" disabled={!canReset} onClick={resetMap}><RotateCcw size={17}/>清空重绘</button>
+          </div>
           {ready && t?.can_switch_mode && !mapping && <button className="save-map" onClick={() => command('switch_mode', {mode: 'mapping'})}>切换至阶段一：重新建图</button>}
           {explore.saved_prefix && <p>已存地图：{explore.saved_prefix}</p>}
         </section>

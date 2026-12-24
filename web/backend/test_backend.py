@@ -1,4 +1,5 @@
 from array import array
+from concurrent.futures import Future
 import json
 import math
 import os
@@ -18,8 +19,8 @@ from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import pytest
 from rcl_interfaces.msg import Log
-from sensor_msgs.msg import CompressedImage, Image, LaserScan
-from std_msgs.msg import Float32, String
+from sensor_msgs.msg import CompressedImage, Image, Imu, LaserScan
+from std_msgs.msg import Float32, Float64, String
 from std_srvs.srv import Trigger
 
 from .bridge import Bridge, RosBridge, create_app
@@ -60,9 +61,11 @@ class Harness:
         self.tf = Mock()
         self.action = Mock()
         self.action.send_goal_async.return_value = Deferred()
-        self.explore_clients = {key: Mock() for key in ('start', 'stop', 'save_map')}
+        self.explore_clients = {key: Mock() for key in ('start', 'stop', 'save_map', 'reset_map')}
         for client in self.explore_clients.values():
             client.service_is_ready.return_value = True
+            client.call_async.return_value = Future()
+            client.call_async.return_value.set_result(Trigger.Response(success=True))
         self.initialpose = Mock()
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
         self.camera_change = Mock()
@@ -407,7 +410,8 @@ def test_logs_deduplicate_and_bound_history(tmp_path):
     assert data['diagnostics'] == {
         'min_scan_m': None, 'front_clear_m': None, 'rear_clear_m': None,
         'persons': 0, 'nearest_person_m': None, 'battery_v': None,
-        'cmd_vx': 0., 'cmd_wz': 0., 'blocked_reason': ''}
+        'cmd_vx': 0., 'cmd_wz': 0., 'blocked_reason': '',
+        'surface_status': 'floor_ok', 'surface_warning': ''}
 
 
 def test_clear_logs_over_websocket(tmp_path):
@@ -481,8 +485,120 @@ def test_live_diagnostics_and_expiry(tmp_path):
         assert diag['min_scan_m'] is None and diag['blocked_reason'] == ''
 
 
+@pytest.mark.parametrize('transport', ['ws', 'http'])
+def test_reset_map(tmp_path, transport):
+    b = app_bridge('mapping', tmp_path)
+    b.map(grid()[0])
+    b.plan, b.dirty_from_carry = [[1., 2.]], True
+    b.telemetry['nav']['status'] = 'NAVIGATING'
+    b.ros.goal_handle = Mock()
+    with TestClient(create_app(b, tmp_path)) as client:
+        if transport == 'http':
+            assert client.post('/api/reset_map').json() == {'ok': True}
+        else:
+            with client.websocket_connect('/ws') as ws:
+                ws.receive_bytes()
+                telemetry(ws)
+                assert command(ws, 'reset_map')['plan'] == []
+    b.ros.goal_handle.cancel_goal_async.assert_called_once()
+    b.ros.teleop_pub.publish.assert_called_with(Twist())
+    b.ros.explore_clients['reset_map'].call_async.assert_called_once_with(Trigger.Request())
+    assert b.map_signature is None and b.map_frame == b'' and not b.plan
+    assert not b.dirty_from_carry and not b.cold_boot_unmapped
+    assert b.logs[-1]['level'] == 'recovery' and '原点已归零' in b.logs[-1]['msg']
+    b.map(grid()[0])
+    assert b.map_rev == 2 and b.map_frame
+
+
+@pytest.mark.parametrize('ax,az,gy', [(.3, .95, 0.), (0., 12.2, 0.), (0., 1., .66)])
+def test_carry_stops_then_resets_once_on_landing(tmp_path, ax, az, gy):
+    b = app_bridge('mapping', tmp_path)
+    b.map(grid()[0])
+    b.explore = {'state': 'RECOVERING'}
+    clients = b.ros.explore_clients
+    imu = Imu()
+    imu.linear_acceleration.x, imu.linear_acceleration.z = ax, az
+    imu.angular_velocity.y = gy
+    with patch('time.monotonic', return_value=10.) as clock:
+        b.imu(imu)
+        clock.return_value += .2
+        b.imu(imu)
+        assert b.dirty_from_carry and b.handling_state == 'airborne'
+        assert b.diagnostics['surface_status'] == 'airborne'
+        clients['stop'].call_async.assert_called_once_with(Trigger.Request())
+        assert b.logs[-1]['tag'] == '安全'
+        imu.linear_acceleration.x, imu.linear_acceleration.z = 0., 9.80665
+        imu.angular_velocity.y = 0.
+        b.imu(imu)
+        assert b.handling_state == 'airborne'  # rate limited
+        clock.return_value += .2
+        b.imu(imu)
+    assert b.diagnostics['surface_status'] == 'needs_reset'
+    b.explore = {'state': 'STOPPED'}
+    b.ros.command('explore', {'action': 'start'})
+    assert not b.dirty_from_carry and b.diagnostics['surface_status'] == 'floor_ok'
+    b.map(grid()[0])
+    b.ros.command('explore', {'action': 'stop'})
+    b.ros.command('explore', {'action': 'start'})
+    assert b.map_frame and clients['start'].call_async.call_count == 2
+    clients['reset_map'].call_async.assert_called_once()
+
+
+def test_desk_edge_warning(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.floor_drop(Float64(data=.181))
+    d = json.loads(b.telemetry_json())['diagnostics']
+    assert d['surface_status'] == 'desk_edge' and '落差 >15cm' in d['surface_warning']
+    b.floor_drop(Float64(data=.18))
+    assert b.diagnostics['surface_status'] == 'floor_ok' and not b.diagnostics['surface_warning']
+
+
+def test_cold_start_and_first_drive(tmp_path):
+    for kind, data in [('explore', {'action': 'start'}), ('teleop', {'vx': .1, 'wz': 0.})]:
+        b = app_bridge('mapping', tmp_path)
+        reset = b.ros.explore_clients['reset_map'].call_async
+        b.ros.command('teleop', {'vx': 0., 'wz': 0.})
+        reset.assert_not_called()
+        b.ros.command(kind, data)
+        b.ros.command(kind, data)
+        reset.assert_called_once()
+        assert not b.cold_boot_unmapped
+        if kind == 'explore':
+            assert b.ros.explore_clients['start'].call_async.call_count == 2
+        else:
+            assert b.ros.teleop_pub.publish.call_args.args[0].linear.x == .1
+
+
+def test_stop_during_cold_reset_cancels_pending_start(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    clients = b.ros.explore_clients
+
+    def stop_before_ack(_):
+        b.ros.command('explore', {'action': 'stop'})
+        return clients['reset_map'].call_async.return_value
+
+    clients['reset_map'].call_async.side_effect = stop_before_ack
+    b.ros.command('explore', {'action': 'start'})
+    clients['start'].call_async.assert_not_called()
+
+
+def test_reset_failure_prevents_start_and_preserves_dirty_map(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.map(grid()[0])
+    b.dirty_from_carry = True
+    clients = b.ros.explore_clients
+    failed = Future()
+    failed.set_result(Trigger.Response(success=False, message='SLAM unavailable'))
+    clients['reset_map'].call_async.return_value = failed
+    with pytest.raises(RuntimeError, match='SLAM unavailable'):
+        b.ros.command('explore', {'action': 'start'})
+    clients['start'].call_async.assert_not_called()
+    assert b.dirty_from_carry and b.map_frame
+
+
 def test_command_logs(tmp_path):
     b = app_bridge('mapping', tmp_path)
+    b.map(grid()[0])
     for action in ('start', 'stop', 'save'):
         b.ros.command('explore', {'action': action})
     for engaged in (True, False):
