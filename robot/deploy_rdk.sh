@@ -114,20 +114,42 @@ if [ "$INSTALL_SERVICE" = true ]; then
 elif [ "$INSTALL_USER_AUTOSTART" = true ]; then
   echo "=== 4. Installing zero-sudo user autostart (XFCE desktop + systemd --user) ==="
   mkdir -p "$HOME/.config/autostart" "$HOME/.config/systemd/user" "$HOME/maps"
-  cat > "$HOME/.config/autostart/wheeltec-web.desktop" <<EOF
+  cat > "$HOME/.config/systemd/user/wheeltec-web.service" <<EOF
+[Unit]
+Description=WHEELTEC v2 Autonomous Mapping, Navigation & Web Console
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_DIR
+Environment=MAP_DIR=$HOME/maps
+Environment=PORT=8080
+ExecStart=/bin/bash $REPO_DIR/robot/run_robot_ui.sh
+StandardOutput=append:$HOME/maps/web_ui.log
+StandardError=append:$HOME/maps/web_ui.log
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
+EOF
+  cat > "$HOME/.config/autostart/wheeltec-web.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=WHEELTEC v2 Web Console
-Exec=/bin/bash -lc 'pgrep -f "web/backend/bridge.py" >/dev/null || nohup /bin/bash "$REPO_DIR/robot/run_robot_ui.sh" > "$HOME/maps/web_ui.log" 2>&1 &'
+Exec=/usr/bin/systemctl --user start wheeltec-web.service
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
 EOF
-  if command -v crontab >/dev/null 2>&1; then
-    (crontab -l 2>/dev/null | grep -v "run_robot_ui.sh" || true; echo "@reboot sleep 8 && pgrep -f 'web/backend/bridge.py' >/dev/null || /bin/bash '$REPO_DIR/robot/run_robot_ui.sh' > '$HOME/maps/web_ui.log' 2>&1") | crontab - || true
+  if old_cron=$(crontab -l 2>/dev/null) && grep -qE '^[[:space:]]*@reboot[[:space:]].*run_robot_ui\.sh' <<< "$old_cron"; then
+    sed '/^[[:space:]]*@reboot[[:space:]].*run_robot_ui\.sh/d' <<< "$old_cron" | crontab - 2>/dev/null || true
   fi
-  nohup /bin/bash "$REPO_DIR/robot/run_robot_ui.sh" > "$HOME/maps/web_ui.log" 2>&1 &
-  sleep 3
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  systemctl --user daemon-reload
+  systemctl --user enable --now wheeltec-web.service
   echo "  [OK] User autostart enabled & web console started! Open http://$(hostname -I | awk '{print $1}'):8080"
 else
   echo "=== Done! Start console anytime via: bash $REPO_DIR/robot/run_robot_ui.sh ==="
