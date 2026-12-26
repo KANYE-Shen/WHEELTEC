@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import cv2
 from builtin_interfaces.msg import Time
 from fastapi.testclient import TestClient
-from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
 import pytest
@@ -68,7 +68,6 @@ class Harness:
             client.call_async.return_value.set_result(Trigger.Response(success=True))
         self.initialpose = Mock()
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
-        self.camera_change = Mock()
 
     def get_clock(self):
         return SimpleNamespace(now=lambda: SimpleNamespace(to_msg=Time))
@@ -295,6 +294,7 @@ def test_goal_success_publishes_fresh_tf_and_records_completion(tmp_path):
     rotation = SimpleNamespace(x=0., y=0., z=0.5, w=math.sqrt(.75))
     ros.tf.lookup_transform.return_value.transform = SimpleNamespace(
         translation=SimpleNamespace(x=1.25, y=-.75), rotation=rotation)
+    ros.tf.lookup_transform.return_value.header.stamp = Time(sec=5, nanosec=400000000)
     ros.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=5_500_000_000))
     bridge.telemetry['nav'] = {'status': 'NAVIGATING', 'goal': [1., -1., 0.]}
     ros.on_goal_result(SimpleNamespace(result=lambda: SimpleNamespace(status=4)))
@@ -304,6 +304,63 @@ def test_goal_success_publishes_fresh_tf_and_records_completion(tmp_path):
     _, sample = bridge.recorder.samples[-1]
     assert sample['event'] == 'goal_complete'
     assert sample['nav']['result_pose'] == pytest.approx([1.25, -.75, math.pi/3])
+
+
+def test_preflight_expires_a_cached_transform_in_ros_time(tmp_path):
+    bridge = app_bridge('mapping', tmp_path)
+    ros = bridge.ros
+    transform = TransformStamped()
+    transform.header.stamp = Time(sec=9, nanosec=100000000)
+    ros.tf.lookup_transform.return_value = transform
+    ros.get_clock = lambda: Mock(now=lambda: Mock(nanoseconds=10_000_000_000))
+    RosBridge.tick(ros)
+    assert bridge.preflight_report()['checks']['tf']['ok']
+    for stale in (Time(sec=8), Time(sec=12)):
+        transform.header.stamp = stale
+        RosBridge.tick(ros)
+        assert not bridge.preflight_report()['checks']['tf']['ok']
+        assert bridge.telemetry['pose'] is None
+
+
+def test_corrupt_color_input_does_not_report_camera_ready(tmp_path):
+    bridge = app_bridge('mapping', tmp_path)
+    bridge.camera_compressed(CompressedImage(data=b'not jpeg'))
+    assert not bridge.preflight_report()['checks']['camera']['ok']
+    bridge.camera_compressed(CompressedImage(data=b'\xff\xd8'))
+    assert not bridge.preflight_report()['checks']['camera']['ok']
+    bridge.camera(Image(width=2, height=1, step=6, encoding='rgb8', data=b''))
+    assert not bridge.preflight_report()['checks']['camera']['ok']
+
+
+def test_empty_scan_cannot_keep_lidar_online(tmp_path):
+    bridge = app_bridge('mapping', tmp_path)
+    bridge.scan(LaserScan())
+    assert not bridge.preflight_report()['checks']['lidar']['ok']
+
+
+def test_slam_localization_needs_the_whole_save_before_stopping_mapping(tmp_path):
+    b = Bridge(None, 'mapping', tmp_path, stack_cmd='dummy', require_posegraph=True)
+    b.ros = Harness(b)
+    with (patch.object(b, 'stop_stack') as stop, patch.object(b, 'start_stack') as start,
+          TestClient(create_app(b, tmp_path)) as client):
+        for suffix in ('yaml', 'pgm', 'posegraph', 'data'):
+            path = tmp_path/('lab.' + suffix)
+            path.touch()
+            assert client.get('/api/maps').json() == {'maps': []}
+            with pytest.raises(ValueError, match='lab'):
+                b.switch_mode('localization', 'lab')
+            path.write_bytes(b'saved')
+        assert client.get('/api/maps').json() == {'maps': ['lab']}
+        for state in ('EXPLORING', 'SAVING', 'RECOVERING'):
+            b.explore = {'state': state}
+            with pytest.raises(RuntimeError):
+                b.switch_mode('localization', 'lab')
+        stop.assert_not_called()
+        assert b.mode == 'mapping'
+        b.explore = {'state': 'COMPLETED'}
+        assert b.switch_mode('localization', 'lab')['ok']
+        stop.assert_called_once()
+        assert start.call_count == 2  # lifespan start + mode switch
 
 
 def test_standalone_does_not_own_stack(tmp_path):
@@ -492,6 +549,7 @@ def test_reset_map(tmp_path, transport):
     b.plan, b.dirty_from_carry = [[1., 2.]], True
     b.telemetry['nav']['status'] = 'NAVIGATING'
     b.ros.goal_handle = Mock()
+    assert json.loads(b.telemetry_json())['map_ready'] is True
     with TestClient(create_app(b, tmp_path)) as client:
         if transport == 'http':
             assert client.post('/api/reset_map').json() == {'ok': True}
@@ -504,10 +562,12 @@ def test_reset_map(tmp_path, transport):
     b.ros.teleop_pub.publish.assert_called_with(Twist())
     b.ros.explore_clients['reset_map'].call_async.assert_called_once_with(Trigger.Request())
     assert b.map_signature is None and b.map_frame == b'' and not b.plan
+    assert json.loads(b.telemetry_json())['map_ready'] is False
     assert not b.dirty_from_carry and not b.cold_boot_unmapped
     assert b.logs[-1]['level'] == 'recovery' and '原点已归零' in b.logs[-1]['msg']
     b.map(grid()[0])
     assert b.map_rev == 2 and b.map_frame
+    assert json.loads(b.telemetry_json())['map_ready'] is True
 
 
 @pytest.mark.parametrize('ax,az,gy', [(.3, .95, 0.), (0., 12.2, 0.), (0., 1., .66)])
@@ -594,6 +654,7 @@ def test_reset_failure_prevents_start_and_preserves_dirty_map(tmp_path):
         b.ros.command('explore', {'action': 'start'})
     clients['start'].call_async.assert_not_called()
     assert b.dirty_from_carry and b.map_frame
+    assert json.loads(b.telemetry_json())['map_ready'] is True
 
 
 def test_command_logs(tmp_path):
@@ -626,8 +687,10 @@ def test_preflight_freshness_and_critical_checks(tmp_path, monkeypatch):
         b.telemetry['pose'] = [0., 0., 0.]
         b.ros.action.server_is_ready.return_value = True
         RosBridge.check_nav_ready(b.ros)
-        b.scan(LaserScan())
-        b.camera_compressed(CompressedImage(data=b'\xff\xd8'))
+        scan = LaserScan(ranges=[1.], range_max=5.)
+        jpeg = CompressedImage(data=cv2.imencode('.jpg', np.zeros((8, 8), np.uint8))[1].tobytes())
+        b.scan(scan)
+        b.camera_compressed(jpeg)
         assert not b.camera_frame and b.last_cam_rx == b.last_scan_rx == 10.
         assert json.loads(b.telemetry_json())['preflight'] == initial
         now.return_value = 11.
@@ -642,7 +705,7 @@ def test_preflight_freshness_and_critical_checks(tmp_path, monkeypatch):
         now.return_value = 12.5
         assert not b.preflight_report()['checks']['lidar']['ok']
         now.return_value = 13.
-        b.scan(LaserScan())
+        b.scan(scan)
         report = b.preflight_report()
         assert not report['ok'] and not report['checks']['camera']['ok']
         assert report['ready_label'] == '需关注 (1项)'
@@ -650,7 +713,7 @@ def test_preflight_freshness_and_critical_checks(tmp_path, monkeypatch):
         with patch('time.time', return_value=946684800.):
             assert b.preflight_report()['ready_label'] == '需关注 (3项)'
         monkeypatch.setenv('ROS_LOCALHOST_ONLY', '1')
-        b.camera_compressed(CompressedImage(data=b'\xff\xd8'))
+        b.camera_compressed(jpeg)
         assert disk.call_count == 1
         now.return_value = 15.
         disk.return_value.free = 2**30 - 1
@@ -769,7 +832,7 @@ def test_self_heal_http_and_ws(tmp_path, monkeypatch):
         run.assert_not_called()
 
 
-def test_lingering_stack_children_keep_virtual_time(tmp_path):
+def test_lingering_stack_children_keep_virtual_time_and_prevent_overlap(tmp_path):
     b = app_bridge('mapping', tmp_path)
     b.stack_cmd, b.stack = 'dummy', Mock(pid=123)
     b.stack.poll.return_value = 0
@@ -777,8 +840,22 @@ def test_lingering_stack_children_keep_virtual_time(tmp_path):
           patch('time.gmtime', return_value=time.gmtime(946684800)),
           patch('os.killpg') as group, patch('subprocess.run') as run,
           patch.object(b, 'start_stack') as start):
-        b.self_heal(BROWSER_MS)
+        with pytest.raises(RuntimeError, match='process group'):
+            b.self_heal(BROWSER_MS)
         group.assert_called_once_with(123, 0)
         run.assert_not_called()
-        start.assert_called_once()
+        start.assert_not_called()
         assert b.preflight_report()['clock_status'] == 'virtual_synced'
+
+
+def test_mode_switch_stops_for_lingering_group_before_swapping_map(tmp_path):
+    b = app_bridge('localization', tmp_path)
+    b.stack_cmd, b.active_map = 'dummy', 'lab'
+    b.stack = Mock(pid=123)
+    b.stack.poll.return_value = 0
+    with patch('os.killpg') as group, patch.object(b, 'start_stack') as start:
+        with pytest.raises(RuntimeError, match='process group'):
+            b.switch_mode('mapping')
+        group.assert_called_once_with(123, 0)
+        start.assert_not_called()
+    assert b.mode == 'localization' and b.active_map == 'lab'

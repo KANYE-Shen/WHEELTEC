@@ -23,14 +23,15 @@ echo "  WHEELTEC Simulation + Web Console"
 echo "  Tier:     $SIM_TIER  (Gazebo 3D GUI: $SIM_GUI)"
 echo "  Map dir:  $SIM_MAP_DIR"
 echo "  Web UI:   http://localhost:$PORT"
-echo "  Stage 1:  Click 'Start auto-map' in browser -> saves lab_map"
-echo "  Stage 2:  Click 'Navigate' next to lab_map -> click/drag goals"
+echo "  Stage 1:  点击「开始全自动建图」 in browser -> saves lab_map"
+echo "  Stage 2:  点击 lab_map 旁的「载入并导航」→ 点选或拖动目标"
 echo "================================================================"
 
 exec python3 "$REPO_DIR/web/backend/bridge.py" \
   --host 0.0.0.0 \
   --port "$PORT" \
   --mode mapping \
+  --require-posegraph \
   --map-dir "$SIM_MAP_DIR" \
   --use-sim-time \
-  --stack-cmd "$REPO_DIR/sim/scripts/sim_stack_runner.sh"
+  --stack-cmd "\"$REPO_DIR/sim/scripts/sim_stack_runner.sh\""

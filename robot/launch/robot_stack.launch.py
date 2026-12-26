@@ -104,15 +104,18 @@ def stack(context):
             }.items(),
         ))
 
+    # The board Web bridge consumes compressed RGB even with detection disabled.
+    native_bpu = bpu and _has_pkg('mono2d_body_detection') and _has_pkg('hobot_codec')
+    if hw or native_bpu:
+        actions.append(Node(
+            package='image_transport', executable='republish', name='republish_color_compressed',
+            arguments=['raw', 'compressed'],
+            remappings=[('in', '/camera/color/image_raw'),
+                        ('out/compressed', '/camera/color/image_raw/compressed')],
+            parameters=[{'format': 'jpeg', 'jpeg_quality': 60}],
+        ))
     if bpu:
-        if _has_pkg('mono2d_body_detection') and _has_pkg('hobot_codec'):
-            actions.append(Node(
-                package='image_transport', executable='republish', name='republish_color_compressed',
-                arguments=['raw', 'compressed'],
-                remappings=[('in', '/camera/color/image_raw'),
-                            ('out/compressed', '/camera/color/image_raw/compressed')],
-                parameters=[{'format': 'jpeg', 'jpeg_quality': 60}],
-            ))
+        if native_bpu:
             actions.append(Node(
                 package='hobot_codec', executable='hobot_codec_republish', name='hobot_codec_bpu_nv12',
                 parameters=[{

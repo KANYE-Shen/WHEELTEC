@@ -12,8 +12,7 @@ class TwistMuxFallback(Node):
     def __init__(self):
         super().__init__('twist_mux')
         self.estop = False
-        self.teleop = (0.0, Twist())
-        self.nav = (0.0, Twist())
+        self.teleop = self.nav = (-float('inf'), Twist())
         self.timeout = 0.5
         self.last_zero_sent = True
         self.pub = self.create_publisher(Twist, '/cmd_vel_mux', 10)
@@ -28,21 +27,23 @@ class TwistMuxFallback(Node):
     def on_estop(self, msg):
         self.estop = bool(msg.data)
         if self.estop:
+            # Unlock is not a motion request, even within the 0.5 s input timeout.
+            self.teleop = self.nav = (-float('inf'), Twist())
             self.pub.publish(Twist())
             self.last_zero_sent = True
 
     def on_teleop(self, msg):
+        if self.estop:
+            return
         self.teleop = (time.monotonic(), msg)
         self.tick()
 
     def on_nav(self, msg):
-        self.nav = (time.monotonic(), msg)
+        if not self.estop:
+            self.nav = (time.monotonic(), msg)
 
     def tick(self):
         if self.estop:
-            if not self.last_zero_sent:
-                self.pub.publish(Twist())
-                self.last_zero_sent = True
             return
         now = time.monotonic()
         if now - self.teleop[0] <= self.timeout:

@@ -116,10 +116,21 @@ def test_sim_real_speed_and_costmaps():
         assert stvl['astra']['topic'] == ('/fusion/obstacle_points' if name == 'local_costmap'
                                           else '/fusion/static_points')
     assert params(loc, 'planner_server')['GridBased']['plugin'].endswith('SmacPlanner2D')
-    tree = ET.parse(CFG / 'nav2_bt_stage2.xml')
-    assert float(tree.find('.//RateController').get('hz')) == 2.
-    assert tree.find('.//Wait') is not None
-    assert tree.find('.//Spin') is None and tree.find('.//BackUp') is None
+
+
+def test_slam_motion_gate_and_localization_contract():
+    for path, paused in [(CFG/'slam_rdk.yaml', True), (SIM/'slam_v2.yaml', False)]:
+        slam = params(yaml.safe_load(path.read_text()), '/**')
+        assert slam.get('start_paused', False) is paused
+        assert slam['minimum_travel_distance'] == 0.
+        assert slam['stationary_keyframe_distance'] == .03 and slam['minimum_travel_heading'] == .1
+        assert slam['scan_queue_size'] == 3
+    for folder in (ROBOT, SIM.parent):
+        tree = ET.parse(folder/'config/nav2_bt_stage2.xml')
+        assert float(tree.find('.//RateController').get('hz')) == 2.
+        assert tree.find('.//Wait') is not None
+        assert tree.find('.//Spin') is None and tree.find('.//BackUp') is None
+        assert '--require-posegraph' in (folder/f'run_{folder.name}_ui.sh').read_text()
 
 
 @pytest.mark.parametrize('mode', ['mapping', 'localization'])
@@ -136,7 +147,8 @@ def test_launch_structure_without_hardware(mode):
     ctx = LaunchContext()
     ctx.launch_configurations.update(mode=mode, map_file='/tmp/demo', enable_hardware='false',
                                      enable_bpu='false', explore_autostart='false')
-    with patch.object(launch, 'ComposableNodeContainer', wraps=ComposableNodeContainer) as create:
+    with (patch.object(launch, '_has_pkg', return_value=True),
+          patch.object(launch, 'ComposableNodeContainer', wraps=ComposableNodeContainer) as create):
         nodes = launch.stack(ctx)
     executables = {n.node_executable for n in nodes if isinstance(n, Node)}
     assert {'component_container_isolated', 'twist_mux', 'collision_monitor'} <= executables
@@ -152,3 +164,69 @@ def test_launch_structure_without_hardware(mode):
     assert ('wheeltec_fusion::PoseGraphMapFuserNode' in plugins) == mapping
     assert ('localization_slam_toolbox_node' in executables) != mapping
     assert ('nav2_map_server::MapServer' in plugins) != mapping
+
+
+@pytest.mark.parametrize('name', ['twist_mux', 'collision_monitor'])
+def test_sim_and_hardware_share_safety_policy(name):
+    sim = params(yaml.safe_load((SIM / (name+'.yaml')).read_text()), name)
+    real = params(config(name), name)
+    assert sim.pop('use_sim_time') is True and real.pop('use_sim_time') is False
+    assert sim == real
+
+
+@pytest.mark.parametrize('bpu, installed', [(False, False), (True, False), (True, True)])
+def test_compressed_preview_is_independent_of_detector(bpu, installed):
+    from launch import LaunchContext
+    from launch_ros.actions import Node
+
+    launch = load_module(ROBOT / 'launch/robot_stack.launch.py')
+    ctx = LaunchContext()
+    ctx.launch_configurations.update(mode='mapping', map_file='/tmp/demo', enable_hardware='true',
+                                     enable_bpu=str(bpu).lower(), explore_autostart='false')
+    packages = {'twist_mux', 'spatio_temporal_voxel_layer'}
+    if installed:
+        packages.update(('mono2d_body_detection', 'hobot_codec'))
+    with (patch.object(launch, '_has_pkg', side_effect=packages.__contains__),
+          patch.object(launch, 'get_package_share_directory', return_value='/opt/mock'),
+          patch.object(launch, 'IncludeLaunchDescription') as include,
+          patch.object(launch, 'Node', wraps=Node) as create):
+        launch.stack(ctx)  # Construct the graph; don't execute any of its nodes.
+    camera = dict(include.call_args.kwargs['launch_arguments'])
+    assert (camera['color_fps'], camera['depth_fps'], camera['uvc_camera_format']) == ('30', '30', 'mjpeg')
+    nodes = [call.kwargs for call in create.call_args_list]
+    preview = [n for n in nodes if n.get('name') == 'republish_color_compressed']
+    assert len(preview) == 1
+    assert dict(preview[0]['remappings']) == {
+        'in': '/camera/color/image_raw', 'out/compressed': '/camera/color/image_raw/compressed'}
+    codecs = [n for n in nodes if n.get('name') == 'hobot_codec_bpu_nv12']
+    assert len(codecs) == int(bpu and installed)
+    if codecs:
+        codec = codecs[0]['parameters'][0]
+        assert (codec['in_format'], codec['sub_topic'], codec['out_format']) == ('jpeg', '/image_jpeg', 'nv12')
+
+
+def test_no_stvl_or_mux_uses_local_fallback_without_depth_clearing(tmp_path, monkeypatch):
+    from tempfile import NamedTemporaryFile
+    from launch import LaunchContext
+    from launch_ros.actions import Node
+
+    launch = load_module(ROBOT / 'launch/robot_stack.launch.py')
+    monkeypatch.setattr(launch, '_has_pkg', lambda name: False)
+    monkeypatch.setattr(launch, 'NamedTemporaryFile', lambda **kw: NamedTemporaryFile(dir=tmp_path, **kw))
+    ctx = LaunchContext()
+    ctx.launch_configurations.update(mode='localization', map_file='/tmp/demo', enable_hardware='false',
+                                     enable_bpu='false', explore_autostart='false')
+    with patch.object(launch, 'ExecuteProcess') as process:
+        nodes = launch.stack(ctx)
+    assert 'twist_mux' not in [node.node_executable for node in nodes if isinstance(node, Node)]
+    assert process.call_args.kwargs['cmd'] == ['python3', str(ROBOT/'scripts/twist_mux_fallback.py')]
+    sources = {}
+    for path in tmp_path.glob('nav2_offline_*.yaml'):
+        config = yaml.safe_load(path.read_text())
+        for scope in ('local_costmap', 'global_costmap'):
+            layer = params(config, scope).get('stvl_layer', {})
+            if 'plugin' in layer:
+                assert layer['plugin'] == 'nav2_costmap_2d::ObstacleLayer'
+                assert layer['astra']['clearing'] is False
+                sources[scope] = layer['astra']['topic']
+    assert sources == {'local_costmap': '/fusion/obstacle_points', 'global_costmap': '/fusion/static_points'}

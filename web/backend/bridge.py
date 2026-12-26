@@ -34,7 +34,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from sensor_msgs.msg import CompressedImage, Image, Imu, LaserScan
 from std_msgs.msg import Bool, Float32, Float64, String
 from std_srvs.srv import Trigger
-from tf2_ros import Buffer, TransformListener
+from tf2_ros import Buffer, TransformException, TransformListener
 
 if __package__:
     from .recorder import Recorder
@@ -54,7 +54,7 @@ EXPLORE_REASONS = {
     'planner rejected, waiting for clearance': '拐角起点紧贴膨胀区，规划受阻准备脱困',
     'action failed, replanning': '当前路径受阻，重新规划新目标',
     'operator stop': '已手动停止自主建图',
-    'inspection complete': '全图探索与盲区补扫完成',
+    'inspection complete': '可达区域巡检结束',
     'operator save': '手动保存地图', 'observing': '已到达目标，观察周围环境',
     'face viewpoint': '调整朝向，对准观察点', 'time budget': '探索时间已到',
     'map or pose graph save failed': '地图或位姿图保存失败', 'save timed out': '保存地图超时',
@@ -83,21 +83,21 @@ NAV_WARNINGS = (
 
 
 class Bridge:
-    def __init__(self, ros, mode, map_dir, stack_cmd=None, active_map=None, use_sim_time=False):
+    def __init__(self, ros, mode, map_dir, stack_cmd=None, active_map=None, use_sim_time=False,
+                 require_posegraph=False):
         self.ros = ros
         self.mode = mode
         self.map_dir = Path(map_dir)
+        self.require_posegraph = require_posegraph
         self.use_sim_time = use_sim_time
         self.stack_cmd = stack_cmd
         self.active_map = active_map
         self.stack = None
         self.stack_lock = threading.RLock()
         self.clock_offset_s = 0.0
-        self.browser_epoch_s = None
         self.clock_synced = time.gmtime().tm_year >= 2025
         self.nav_ready = False
-        self.last_scan_rx = self.last_map_rx = self.last_cam_rx = -math.inf
-        self.last_odom_or_tf_rx = self.last_bpu_rx = -math.inf
+        self.last_scan_rx = self.last_cam_rx = self.last_bpu_rx = -math.inf
         self._preflight_at = self._disk_at = -math.inf
         self.map_rev = 0
         self.map_frame = b''
@@ -145,8 +145,7 @@ class Bridge:
                 not MIN_EPOCH_S * 1000 <= client_ms < 253402300800000):
             raise ValueError('invalid client_ms')
         with self.lock:
-            self.browser_epoch_s = client_ms / 1000.
-            offset = self.browser_epoch_s - self._os_time()
+            offset = client_ms / 1000. - self._os_time()
             new_offset = offset if abs(offset) > 5. else 0.
             delta = new_offset - self.clock_offset_s
             self.clock_offset_s = new_offset
@@ -196,8 +195,8 @@ class Bridge:
             checks = {
                 'tf': dict(ok=tf, detail='定位TF正常' if tf else '等待TF树'),
                 'lidar': dict(ok=lidar, detail='雷达在线' if lidar else '雷达无数据'),
-                'camera': dict(ok=camera, detail='Astra在线' if camera else '相机待命/异常'),
-                'nav2': dict(ok=self.nav_ready, detail='Nav2已激活' if self.nav_ready else '等待Nav2激活'),
+                'camera': dict(ok=camera, detail='收到彩色帧' if camera else '等待彩色帧'),
+                'nav2': dict(ok=self.nav_ready, detail='导航接口可用' if self.nav_ready else '等待导航接口'),
                 'battery': dict(ok=not low, warn=low, detail='未读取' if bat is None else f'{bat:.1f}V'),
                 'clock': dict(ok=aligned, detail='时钟已对齐' if aligned else 'RTC未同步'),
                 'disk': dict(ok=free is not None and free >= 1.,
@@ -261,6 +260,8 @@ class Bridge:
             self.add_log('warn', '安全', '检测到小车被人工拿起/大幅倾斜，已自动暂停建图防止空中废图重叠；落地放稳后请点「清空地图重绘」或直接开始建图')
 
     def scan(self, msg):
+        if not len(msg.ranges):
+            return
         now = time.monotonic()
         self.last_scan_rx = now
         if now - self.last_scan < .25:
@@ -309,7 +310,7 @@ class Bridge:
             data = {'pose': self.telemetry.get('pose'),
                     'nav': nav.copy() if isinstance(nav, dict) else nav,
                     'sim_time': self.telemetry.get('sim_time'),
-                    'mode': self.mode, 'map_rev': self.map_rev,
+                    'mode': self.mode, 'map_rev': self.map_rev, 'map_ready': bool(self.map_frame),
                     'can_switch_mode': self.stack_cmd is not None,
                     'active_map': self.active_map,
                     'explore': self.explore, 'plan': self.plan,
@@ -319,12 +320,22 @@ class Bridge:
         data['preflight'] = self.preflight_report(cached=True)
         return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
+    def map_available(self, prefix):
+        # Custom map-server-only clients still consume the original YAML/PGM pair.
+        if not self.require_posegraph:
+            return prefix.with_suffix('.yaml').is_file() and prefix.with_suffix('.pgm').is_file()
+        files = (prefix.with_suffix(ext) for ext in ('.yaml', '.pgm', '.posegraph', '.data'))
+        try:
+            return all(p.is_file() and p.stat().st_size > 0 for p in files)
+        except FileNotFoundError:  # A save may be replaced while the list is being read.
+            return False
+
     def _validate_map_name(self, map_name):
         if not isinstance(map_name, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', map_name):
             raise ValueError('invalid map_name')
         prefix = self.map_dir / map_name
-        if not (prefix.with_suffix('.yaml').is_file() and prefix.with_suffix('.pgm').is_file()):
-            raise ValueError(f'map not found: {map_name}')
+        if not self.map_available(prefix):
+            raise ValueError(f'map missing or incomplete: {map_name}')
         return prefix
 
     @contextmanager
@@ -341,35 +352,51 @@ class Bridge:
         if not self.stack_cmd:
             return
         with self.stack_lock:
-            if self.stack is not None and self.stack.poll() is None:
-                return
+            if self.stack is not None:
+                if self.stack.poll() is None:
+                    return
+                self.stop_stack()  # A dead launch parent need not mean an empty group.
             base = list(self.stack_cmd) if isinstance(self.stack_cmd, (list, tuple)) else shlex.split(
                 self.stack_cmd, posix=(os.name != 'nt'))
             prefix = str(self.map_dir / (self.active_map if self.mode == 'localization' and self.active_map else 'lab_map'))
             cmd = base + [self.mode, prefix]
             kwargs = {'start_new_session': True} if os.name == 'posix' else {}
             if recovery:
-                kwargs['env'] = dict(os.environ, EXPLORE_AUTOSTART='false', ROS_LOCALHOST_ONLY='1')
+                kwargs['env'] = dict(os.environ, EXPLORE_AUTOSTART='false',
+                                     WHEELTEC_LOCALHOST_ONLY='1', ROS_LOCALHOST_ONLY='1')
             self.stack = subprocess.Popen(cmd, **kwargs)
+
+    @staticmethod
+    def _group_alive(proc):
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
     def stop_stack(self):
         with self.stack_lock:
             proc = self.stack
-            if proc is None or proc.poll() is not None:
-                self.stack = None
+            if proc is None:
                 return
             if os.name == 'posix':
-                for sig, timeout in ((signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except ProcessLookupError:
-                        break
-                    try:
-                        proc.wait(timeout=timeout)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-            else:
+                # Only signal the group we launched, starting with a live owner.
+                if proc.poll() is None:
+                    for sig, timeout in ((signal.SIGINT, 5.), (signal.SIGTERM, 3.), (signal.SIGKILL, 2.)):
+                        try:
+                            os.killpg(proc.pid, sig)
+                        except ProcessLookupError:
+                            break
+                        deadline = time.monotonic() + timeout
+                        while proc.poll() is None or self._group_alive(proc):
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(.05)
+                        else:
+                            break
+                if self._group_alive(proc):
+                    raise RuntimeError('stack process group still active; cannot restart or change clock')
+            elif proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=5.0)
@@ -380,18 +407,11 @@ class Bridge:
                 raise RuntimeError('stack did not stop')
             self.stack = None
 
-    def _align_stopped_clock(self, proc):
+    def _align_stopped_clock(self):
         epoch = self.wall_time()
         # ROS 2 builtin_interfaces/Time.sec is signed int32. Never step a simulator host.
         if self.use_sim_time or time.gmtime().tm_year >= 2025 or not MIN_EPOCH_S <= epoch < 2**31:
             return
-        # A launch parent can exit before its children. Keep virtual time in that case.
-        if proc is not None and os.name == 'posix':
-            try:
-                os.killpg(proc.pid, 0)
-                return
-            except ProcessLookupError:
-                pass
         try:
             result = subprocess.run(['sudo', '-n', 'date', '-u', '-s', f'@{int(epoch)}'],
                                     timeout=2, capture_output=True)
@@ -411,8 +431,7 @@ class Bridge:
         with self.lock:
             self.telemetry.update(pose=None, gaze=None, nav={'status': 'IDLE'})
             self.nav_ready = False
-            self.last_scan_rx = self.last_map_rx = self.last_cam_rx = -math.inf
-            self.last_odom_or_tf_rx = self.last_bpu_rx = self._preflight_at = -math.inf
+            self.last_scan_rx = self.last_cam_rx = self.last_bpu_rx = self._preflight_at = -math.inf
             self.plan, self.explore = [], {}
             self.map_signature, self.map_frame = None, b''
             self.cold_boot_unmapped = self.mode == 'mapping' and not self.use_sim_time
@@ -428,12 +447,11 @@ class Bridge:
                 raise RuntimeError('请先停止导航或探索，再进行一键整备')
             if client_ms is not None:
                 self.sync_clock(client_ms)
-            self.add_log('recovery', '系统', '开始一键整备自愈：停止栈、清理残留DDS与USB占用、对齐时钟并冷重启…')
+            self.add_log('recovery', '系统', '正在停止本控制台管理的进程组，核对时钟并重启…')
             if self.ros is not None:
                 self.ros.teleop_pub.publish(Twist())
-            proc = self.stack
             self.stop_stack()
-            self._align_stopped_clock(proc)
+            self._align_stopped_clock()
             self._reset_stack_state()
             self.start_stack(recovery=True)
             return {'ok': True}
@@ -450,6 +468,8 @@ class Bridge:
         with self.stack_operation():
             if self.estop:
                 raise RuntimeError('release E-Stop before switching mode')
+            if self.explore.get('state') in ACTIVE_EXPLORATION | {'SAVING'}:
+                raise RuntimeError('请先停止探索或等待地图保存结束，再切换模式')
             if self.telemetry.get('nav', {}).get('status') == 'NAVIGATING':
                 raise RuntimeError('cancel active navigation goal before switching mode')
             self.stop_stack()
@@ -490,7 +510,6 @@ class Bridge:
                 raise RuntimeError(result.message or '清空地图失败')
             with self.lock:
                 self.map_signature, self.map_frame, self.plan = None, b'', []
-                self.last_map_rx = -math.inf
                 self.cold_boot_unmapped = False
                 self.dirty_from_carry = self.last_lift != last_lift
                 self._surface_status()
@@ -510,7 +529,6 @@ class Bridge:
     def map(self, msg):
         if len(msg.data) <= 1:  # SLAM replaces its latched map with a blank on reset.
             return
-        self.last_map_rx = time.monotonic()
         data = np.asarray(msg.data, dtype=np.int8).reshape(msg.info.height, msg.info.width)
         origin = msg.info.origin
         q = origin.orientation
@@ -533,12 +551,12 @@ class Bridge:
                 yaw) + png.tobytes()
 
     def camera_compressed(self, msg):
+        if bytes(msg.data[:2]) != b'\xff\xd8' or bytes(msg.data[-2:]) != b'\xff\xd9':
+            return
         now = self.last_cam_rx = time.monotonic()
         if not self.camera_clients or now-self.last_camera_encode < .1:
             return
         payload = bytes(msg.data)
-        if not payload.startswith(b'\xff\xd8'):
-            return
         with self.lock:
             self.camera_frame = b'\x02' + payload
             self.camera_stamp = now
@@ -546,6 +564,9 @@ class Bridge:
             self.last_compressed_camera = now
 
     def camera(self, msg):
+        if (not msg.width or not msg.height or msg.encoding.lower() not in ('rgb8', 'bgr8')
+                or msg.step < msg.width*3 or len(msg.data) != msg.step*msg.height):
+            return
         now = self.last_cam_rx = time.monotonic()
         if (not self.camera_clients or now-self.last_camera_encode < .1
                 or now-self.last_compressed_camera < 1.0):
@@ -555,14 +576,25 @@ class Bridge:
         raw = raw.reshape(msg.height, msg.width, channels)
         if msg.encoding.lower() == 'rgb8':
             raw = cv2.cvtColor(raw, cv2.COLOR_RGB2BGR)
-        elif msg.encoding.lower() != 'bgr8':
-            return
         ok, jpeg = cv2.imencode('.jpg', raw, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if ok:
             with self.lock:
                 self.camera_frame = b'\x02' + jpeg.tobytes()
                 self.camera_stamp = now
                 self.last_camera_encode = now
+
+
+def fresh_pose(tf, now_ns):
+    # TF2 may return a cached transform long after the producer stopped.
+    try:
+        sample = tf.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+    except (TransformException, LookupError):
+        return None
+    stamp = sample.header.stamp
+    if abs(now_ns - (stamp.sec * 10**9 + stamp.nanosec)) > 10**9:
+        return None
+    p, q = sample.transform.translation, sample.transform.rotation
+    return [p.x, p.y, math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))]
 
 
 class RosBridge(Node):
@@ -628,7 +660,7 @@ class RosBridge(Node):
         b = self.bridge
         with b.lock:
             previous, b.explore = b.explore, status
-        if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level')):
+        if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level', 'wait_cause')):
             return
         state, reason = status.get('state'), status.get('reason')
         if not isinstance(state, str) or (reason is not None and not isinstance(reason, str)):
@@ -636,6 +668,8 @@ class RosBridge(Node):
         recovery = status.get('recovery_level', 0)
         text = (EXPLORE_REASONS.get(reason) or status.get('decision')
                 or EXPLORE_STATES.get(state, '探索状态更新'))
+        if status.get('wait_cause') and status.get('decision'):
+            text = status['decision']
         event, b.last_event = b.last_event, None
         if event and time.monotonic() - event[0] < 2.5 and event[1] in (text, status.get('decision')):
             return
@@ -700,17 +734,13 @@ class RosBridge(Node):
         self.bridge.plan = [[p.pose.position.x, p.pose.position.y] for p in poses]
 
     def tick(self):
-        try:
-            t = self.tf.lookup_transform('map', 'base_footprint', rclpy.time.Time()).transform
-            p, q = t.translation, t.rotation
-            yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
-            pose = [p.x, p.y, yaw]
-            self.bridge.last_odom_or_tf_rx = time.monotonic()
-        except Exception:
-            pose = None
+        now = self.get_clock().now().nanoseconds
+        pose = fresh_pose(self.tf, now)
+        if (pose is None) != (self.bridge.telemetry['pose'] is None):
+            self.bridge._preflight_at = -math.inf
         self.bridge.telemetry['pose'] = pose
         self.bridge.telemetry['gaze'] = [*pose, 1.0193, 2.4] if pose else None
-        self.bridge.telemetry['sim_time'] = self.get_clock().now().nanoseconds / 1e9
+        self.bridge.telemetry['sim_time'] = now / 1e9
         self.bridge.record(pose)
 
     @staticmethod
@@ -827,15 +857,10 @@ class RosBridge(Node):
         self.bridge.plan = []
         self.bridge.telemetry['nav']['status'] = {4: 'SUCCEEDED', 5: 'CANCELED'}.get(status, 'FAILED')
         if status == 4:
-            try:
-                transform = self.tf.lookup_transform('map', 'base_footprint', rclpy.time.Time()).transform
-                p, q = transform.translation, transform.rotation
-                pose = [p.x, p.y, math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))]
-            except Exception:
-                pose = None
-            stamp = self.get_clock().now().nanoseconds / 1e9
+            now = self.get_clock().now().nanoseconds
+            pose = fresh_pose(self.tf, now)
             self.bridge.telemetry['nav']['result_pose'] = pose
-            self.bridge.telemetry['nav']['result_time'] = stamp
+            self.bridge.telemetry['nav']['result_time'] = now / 1e9
             self.bridge.record(pose, event='goal_complete')
         self.goal_handle = None
 
@@ -900,7 +925,7 @@ def create_app(bridge, static_dir):
     @app.get('/api/maps')
     def maps():
         return {'maps': sorted(p.stem for p in bridge.map_dir.glob('*.yaml')
-                               if p.with_suffix('.pgm').is_file())}
+                               if bridge.map_available(p))}
 
     @app.websocket('/ws')
     async def websocket(ws: WebSocket):
@@ -994,6 +1019,8 @@ def main():
     parser.add_argument('--static-dir', default='../frontend/dist')
     parser.add_argument('--use-sim-time', action='store_true')
     parser.add_argument('--compressed-camera', action='store_true')
+    parser.add_argument('--require-posegraph', action='store_true',
+                        help='Only offer non-empty YAML/PGM/posegraph/data sets for SLAM localization')
     parser.add_argument('--stack-cmd', default=None)
     parser.add_argument('--active-map', default=None)
     args = parser.parse_args()
@@ -1004,7 +1031,8 @@ def main():
     rclpy.init(args=['--ros-args', '-p', 'use_sim_time:='+str(args.use_sim_time).lower()],
                signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
     bridge = Bridge(None, args.mode, args.map_dir, stack_cmd=args.stack_cmd,
-                    active_map=args.active_map, use_sim_time=args.use_sim_time)
+                    active_map=args.active_map, use_sim_time=args.use_sim_time,
+                    require_posegraph=args.require_posegraph)
     ros = RosBridge(bridge, compressed_only=args.compressed_camera)
     bridge.ros = ros
     executor = SingleThreadedExecutor()
@@ -1015,11 +1043,13 @@ def main():
         import uvicorn
         uvicorn.run(create_app(bridge, static_dir), host=args.host, port=args.port)
     finally:
-        bridge.stop_stack()
-        executor.shutdown()
-        thread.join()
-        ros.destroy_node()
-        rclpy.try_shutdown()
+        try:
+            bridge.stop_stack()
+        finally:
+            executor.shutdown()
+            thread.join()
+            ros.destroy_node()
+            rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

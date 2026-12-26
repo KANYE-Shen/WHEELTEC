@@ -1,5 +1,5 @@
 <!--
-  Stage 2 navigation BT: replans at 1 Hz and yields politely to walking humans
+  Stage 2 navigation BT: replans at 2 Hz and yields politely to walking humans
   (Wait without blind BackUp/Spin or local STVL wipes that would erase <0.60 m
   Astra blind-zone low obstacles). Global costmap clears only if planning fails.
 -->
