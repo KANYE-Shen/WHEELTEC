@@ -235,7 +235,11 @@ class Trial(Node):
             self.align(-1.57)
             self.navigate(.29, -2.70, -1.57)
             self.wait(1.)
-            hits = metrics.check_collisions(self.path, self.meta, FOOTPRINT)
+            # Keep the exact scored path even if recall, contact or teardown fails.
+            with tempfile.NamedTemporaryFile(prefix='fusion_tier2_', suffix='.npy', delete=False) as trace:
+                np.save(trace, self.path)
+            print('  trajectory', trace.name, flush=True)
+            hits = metrics.report_collisions(self.path, self.meta, FOOTPRINT)
             print('  collision samples', len(hits), 'of', len(self.path))
             if hits:
                 print('  first and last contact', self.path[hits[0]], self.path[hits[-1]])

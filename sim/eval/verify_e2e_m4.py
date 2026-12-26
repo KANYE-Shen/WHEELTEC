@@ -184,7 +184,7 @@ def stage2(prefix):
                     spin.join()
                     executor.remove_node(node)
                     np.save(prefix.parent/'stage2.npy', node.path)
-                    hits = metrics.check_collisions(node.path, node.meta, FOOTPRINT)
+                    hits = metrics.report_collisions(node.path, node.meta, FOOTPRINT)
                     print(f'  Stage 2 contacts={len(hits)}/{len(node.path)} actors={len(node.walks)}')
                     if hits:
                         print('  first contact', node.path[hits[0]])

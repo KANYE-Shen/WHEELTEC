@@ -113,3 +113,31 @@ def check_collisions(trajectory_poses, meta, footprint):
                 or any(cv2.rotatedRectangleIntersection(body, rect)[0] for rect in rectangles)):
             hits.append(index)
     return hits
+
+
+def report_collisions(poses, meta, footprint):
+    """Score timestamped poses as before; identify consecutive samples per object.
+
+    Only recheck failing samples. Simultaneous overlaps get separate log lines
+    but still count as one sample in the acceptance gate.
+    """
+    hits = check_collisions(poses, meta, footprint)
+    if not hits:
+        return hits
+    failed = [poses[i] for i in hits]
+    empty = dict(walls=[], clutter=[], legs=[], actors=[])
+    spans = []
+    for kind in empty:
+        for number, obj in enumerate(meta[kind]):
+            subset = {**empty, kind: [obj]}
+            matching = check_collisions(failed, subset, footprint)
+            if not matching:
+                continue
+            indices = np.asarray([hits[i] for i in matching])
+            name = obj.get('name', f'{kind}[{number}]')
+            for group in np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1):
+                spans.append((group[0], group[-1], name))
+    for start, end, name in sorted(spans):
+        print(f'  overlap {name}: {poses[start][3]:.3f}–{poses[end][3]:.3f} s, '
+              f'samples={end-start+1}, indices={start}..{end}', flush=True)
+    return hits

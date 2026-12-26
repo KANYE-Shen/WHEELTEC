@@ -76,7 +76,7 @@ class Trial(Node):
     def score(self):
         assert self.grid is not None and self.path and self.path[-1][3] > 0
         np.save(self.directory/'trajectory.npy', self.path)
-        hits = metrics.check_collisions(self.path, self.meta, FOOTPRINT)
+        hits = metrics.report_collisions(self.path, self.meta, FOOTPRINT)
         wall = metrics.wall_accuracy_p95(self.grid, self.meta)
         legs = metrics.thin_leg_recall(self.grid, self.meta)
         floor = metrics.floor_clutter_recall(self.grid, self.meta)

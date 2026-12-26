@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from sim.eval.metrics import (check_collisions, dynamic_ghost_ratio, floor_clutter_recall, goal_errors,
-                              thin_leg_recall, wall_accuracy_p95)
+                              report_collisions, thin_leg_recall, wall_accuracy_p95)
 
 
 @pytest.fixture
@@ -52,6 +52,25 @@ def test_oriented_collisions_and_moving_actor(scene):
     poses = [(1.81, 0, 0), (1.81, 0, np.pi/2), (0, 1, 0), (.525, .225, 0)]
     assert check_collisions(poses, meta, footprint) == [0, 2, 3]
     assert check_collisions([(0, 0, 0, 0), (0, 0, 0, 2)], meta, footprint) == [1]
+
+
+def test_overlap_runs_keep_gaps_and_simultaneous_objects_without_double_counting(scene, capsys):
+    _, _, meta = scene
+    meta['clutter'][0]['name'] = 'case_5'
+    meta['actors'][0]['name'] = 'walker'
+    footprint = [(-.15, -.118), (-.15, .119), (.146, .119), (.146, -.118)]
+    # Two visits to the same box, then a moving actor and the leg at (−1, 0).
+    poses = [(0., 1., 0., .1), (0., 1., 0., .2), (0., 2., 0., .3),
+             (0., 1., 0., .4), (-1., 0., 0., 8.)]
+    assert report_collisions(poses, meta, footprint) == [0, 1, 3, 4]
+    assert capsys.readouterr().out.splitlines() == [
+        '  overlap case_5: 0.100–0.200 s, samples=2, indices=0..1',
+        '  overlap case_5: 0.400–0.400 s, samples=1, indices=3..3',
+        '  overlap legs[1]: 8.000–8.000 s, samples=1, indices=4..4',
+        '  overlap walker: 8.000–8.000 s, samples=1, indices=4..4',
+    ]
+    assert report_collisions(poses[2:3], meta, footprint) == []
+    assert not capsys.readouterr().out
 
 
 def test_nav2_success_can_still_miss_the_world_target():
