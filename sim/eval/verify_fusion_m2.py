@@ -5,7 +5,6 @@ from math import atan2, cos, hypot, radians, sin
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +28,7 @@ from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformListener
 
 import metrics
+from launch_health import LaunchHealth
 from verify_sim_m1 import SIM, TIERS, stamp
 
 FOOTPRINT = [[-.150, -.118], [-.150, .119], [.146, .119], [.146, -.118]]
@@ -135,6 +135,7 @@ class Trial(Node):
     def until(self, done, timeout=45):
         limit = time.monotonic()+timeout
         while not done():
+            self.health.check()
             if self.proc.poll() is not None or time.monotonic() > limit:
                 raise RuntimeError(f'timeout or launch exit at t={self.now}, pose={self.path[-1:]}')
             rclpy.spin_once(self, timeout_sec=.15)
@@ -254,25 +255,13 @@ class Trial(Node):
             assert len(values) >= 5 and np.mean(values) < limit
 
     def stop(self):
-        if self.manager.service_is_ready() and self.proc.poll() is None:
-            request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
-            future = self.manager.call_async(request)
-            rclpy.spin_until_future_complete(self, future, timeout_sec=8)
-        if self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGINT)
-            try:
-                self.proc.wait(15)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-                self.proc.wait()
-        for _ in range(25):
-            try:
-                os.killpg(self.proc.pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(.1)
-        os.killpg(self.proc.pid, signal.SIGKILL)
-        raise RuntimeError('launch left a live process group')
+        try:
+            if self.manager.service_is_ready() and self.proc.poll() is None:
+                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+                future = self.manager.call_async(request)
+                rclpy.spin_until_future_complete(self, future, timeout_sec=8)
+        finally:
+            self.health.stop(self.proc)
 
 
 def run(tier):
@@ -283,6 +272,7 @@ def run(tier):
             'unmasked_baseline:='+('true' if tier == TIERS[2] else 'false')]
     with tempfile.NamedTemporaryFile(prefix='fusion_', suffix='.log', delete=False) as log:
         print('  log', log.name, flush=True)
+        node.health = LaunchHealth(log.name)
         node.proc = subprocess.Popen(args, start_new_session=True, stdout=log, stderr=subprocess.STDOUT,
                                      env=dict(os.environ, IGN_PARTITION=f'm2_{os.getpid()}_{tier}'))
         try:
@@ -292,8 +282,7 @@ def run(tier):
                 node.stop()
             finally:
                 node.destroy_node()
-        assert node.proc.returncode == 0, node.proc.returncode
-        print('  PASS, process group empty', flush=True)
+        print('  PASS', flush=True)
 
 
 if __name__ == '__main__':

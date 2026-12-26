@@ -5,7 +5,6 @@ import json
 import math
 import os
 from pathlib import Path
-import signal
 import socket
 import struct
 import subprocess
@@ -24,6 +23,7 @@ import websockets
 import yaml
 
 import metrics
+from launch_health import LaunchHealth
 from verify_explore_m3 import Trial
 from verify_fusion_m2 import FOOTPRINT
 from verify_sim_m1 import SIM
@@ -50,9 +50,11 @@ def verify_map(frame, prefix, grid):
     print(f'  /map {w}x{h} rev={rev} PNG={png.size} JSON={raw} saved={1-png.size/raw:.3%}')
     assert png.size < .10*raw
     clearance = cv2.distanceTransform((pixels == 254).astype(np.uint8), cv2.DIST_L2, 5)*res
-    for x, y, _ in CLICKS:
+    for i, (x, y, _) in enumerate(CLICKS, 1):
         col, row = math.floor((x-ox)/res), math.floor((y-oy)/res)
-        assert 0 <= row < h and 0 <= col < w and clearance[row, col] > .24, (x, y)
+        assert 0 <= row < h and 0 <= col < w, f'goal {i} {(x, y)} outside saved map'
+        assert clearance[row, col] > .24, (
+            f'goal {i} {(x, y)}: clearance {clearance[row, col]:.3f} m; need >0.24 m before navigation')
 
 
 async def navigate(node, prefix, port):
@@ -67,6 +69,7 @@ async def navigate(node, prefix, port):
             await ws.send(json.dumps(dict(type=kind, **kwargs)))
 
         async def receive():
+            node.health.check()
             frame = await asyncio.wait_for(ws.recv(), 4)
             assert isinstance(frame, str), 'unexpected repeated map / unsolicited JPEG'
             msg = json.loads(frame)
@@ -97,13 +100,14 @@ async def navigate(node, prefix, port):
                     report += 10
                 if nav['status'] != 'NAVIGATING':
                     assert i <= 5 and nav['status'] == 'SUCCEEDED' and planned, nav
-                    truth = node.path[-1][:2]
                     result_pose = nav.get('result_pose')
                     assert result_pose and math.isfinite(nav.get('result_time', float('nan'))), nav
-                    error = math.dist(goal[:2], result_pose[:2])
+                    error, truth_error = metrics.goal_errors(
+                        goal, result_pose, nav['result_time'], node.path.copy(), node.meta)
                     print(f'  goal {i} SUCCEEDED map_target={goal[:2]} map_tf={result_pose[:2]} '
-                          f'error={error:.6f} m simulator={truth}')
+                          f'tf_error={error:.6f} m world_error={truth_error:.6f} m')
                     assert error < .15
+                    assert truth_error < .15
                     break
                 planned |= bool(msg['plan'])
                 if i == 6 and math.dist(node.path[-1][:2], first[:2]) > .04 and abs(node.speed) > .02:
@@ -156,6 +160,7 @@ def stage2(prefix):
                '--map-dir', str(prefix.parent), '--host', '127.0.0.1', '--port', str(port), '--use-sim-time']
     print('Stage 2', prefix, 'port', port)
     log = prefix.parent/'localization.log'
+    node.health = LaunchHealth(log)
     with log.open('w') as out, (prefix.parent/'bridge.log').open('w') as web:
         stack = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
                                  env=dict(os.environ, IGN_PARTITION=f'm4_{os.getpid()}'))
@@ -165,6 +170,7 @@ def stage2(prefix):
                 deadline = time.monotonic()+100
                 while (node.now < 8 or node.grid is None or not node.path or
                        'Managed nodes are active' not in log.read_text(errors='replace')):
+                    node.health.check()
                     assert time.monotonic() < deadline and stack.poll() is None and bridge.poll() is None, log
                     rclpy.spin_once(node, timeout_sec=.2)
                 executor = rclpy.executors.SingleThreadedExecutor()
@@ -184,7 +190,7 @@ def stage2(prefix):
                         print('  first contact', node.path[hits[0]])
                 assert not hits and len(node.walks) == 3 and all(
                     np.linalg.norm(np.ptp(w, axis=0)) > 1 for w in node.walks.values())
-                assert 'process has died' not in log.read_text(errors='replace')
+                node.health.check(final=True)
             finally:
                 if bridge.poll() is None:
                     bridge.terminate()

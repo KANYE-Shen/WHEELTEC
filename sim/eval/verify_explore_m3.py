@@ -5,7 +5,6 @@ import json
 from math import atan2
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ from std_msgs.msg import Float64, String
 from tf2_msgs.msg import TFMessage
 
 import metrics
+from launch_health import LaunchHealth
 from verify_fusion_m2 import FOOTPRINT
 from verify_sim_m1 import SIM, TIERS, stamp
 
@@ -65,10 +65,11 @@ class Trial(Node):
 
     def update(self, msg):
         data = json.loads(msg.data)
-        if any(self.status.get(k) != data[k] for k in ('state', 'reason', 'target')):
+        if any(self.status.get(k) != data.get(k) for k in ('state', 'reason', 'target', 'wait_cause')):
+            wait = ' wait='+data['wait_cause'] if data.get('wait_cause') else ''
             print(f"  {self.now:.2f} {data['state']} {data['reason']} gaze={data['gaze_count']} "
                   f"seen={data['astra_coverage_ratio']:.3f} pose={np.round(self.path[-1:], 2)} "
-                  f"target={np.round(data['target'] or [], 2)}", flush=True)
+                  f"target={np.round(data['target'] or [], 2)}{wait}", flush=True)
         self.last_status = self.now
         self.status = data
 
@@ -105,34 +106,19 @@ class Trial(Node):
             gates['walking'] = len(self.walks) == 3 and all(
                 np.linalg.norm(np.ptp(w, axis=0)) > 1 for w in self.walks.values())
         failed = [k for k, ok in gates.items() if not ok]
-        print('  FAIL '+str(failed) if failed else '  PASS', flush=True)
+        print('  score FAIL '+str(failed) if failed else '  score OK; checking teardown', flush=True)
         return not failed
 
     def shutdown(self, proc):
         clean = False
-        if rclpy.ok() and proc.poll() is None and self.manager.service_is_ready():
-            req = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
-            future = self.manager.call_async(req)
-            rclpy.spin_until_future_complete(self, future, timeout_sec=8)
-            clean = future.done() and future.result().success
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(20)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-        for _ in range(25):
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                if proc.returncode == 0 or (clean and proc.returncode == 1):
-                    print('  launch group empty', flush=True)
-                    return
-                raise RuntimeError(f'launch exited {proc.returncode}') from None
-            time.sleep(.1)
-        os.killpg(proc.pid, signal.SIGKILL)
-        raise RuntimeError('launch left a live process group')
+        try:
+            if rclpy.ok() and proc.poll() is None and self.manager.service_is_ready():
+                req = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+                future = self.manager.call_async(req)
+                rclpy.spin_until_future_complete(self, future, timeout_sec=8)
+                clean = future.done() and future.result().success
+        finally:
+            self.health.stop(proc, lifecycle_ok=clean)
 
     def run(self):
         print(self.name, self.directory, flush=True)
@@ -141,22 +127,26 @@ class Trial(Node):
                 f'explore_timeout_s:={self.budget-10}.0',
                 'camera_pitch_error_deg:='+('1.5' if self.tier in (2, 4) else '0.0')]
         with (self.directory/'launch.log').open('w') as log:
+            self.health = LaunchHealth(log.name)
             proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                     env=dict(os.environ, IGN_PARTITION=f'm3_{os.getpid()}_{self.tier}'))
             try:
                 end = time.monotonic()+self.budget*10
                 while self.now <= self.budget and self.status.get('state') not in ('COMPLETED', 'STOPPED'):
+                    self.health.check()
                     if self.now-self.last_status > 10:
                         raise RuntimeError('explorer status lost')
                     if proc.poll() is not None or time.monotonic() > end:
                         raise RuntimeError(f'launch exit or wall timeout at {self.now}')
                     rclpy.spin_once(self, timeout_sec=.15)
                 assert proc.poll() is None, 'mid-run launch crash'
-                if 'process has died' in (self.directory/'launch.log').read_text(errors='replace'):
-                    raise RuntimeError('launch child crashed during the trial')
-                return self.score()
+                self.health.check(final=True)
+                passed = self.score()
             finally:
                 self.shutdown(proc)
+        if passed:
+            print('  PASS', flush=True)
+        return passed
 
 
 if __name__ == '__main__':

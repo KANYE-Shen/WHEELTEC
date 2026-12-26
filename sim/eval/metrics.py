@@ -3,7 +3,7 @@
 OccupancyGrid values >= 50 are occupied. Object recall allows half a grid cell
 (diagonal) for quantization. Distances are metres and ratios are fractions.
 """
-from math import atan2, cos, pi, sin
+from math import atan2, cos, dist, pi, sin
 
 import cv2
 import numpy as np
@@ -76,6 +76,17 @@ def wall_accuracy_p95(grid, meta):
             points = np.column_stack((face, samples) if vertical else (samples, face))
             distances.append(tree.query(points)[0])
     return float(np.percentile(np.concatenate(distances), 95))
+
+
+def goal_errors(goal, result_pose, result_time, trajectory, meta):
+    """Return (map TF error, simulator truth error) in metres at action completion."""
+    # The generated worlds spawn at (x,y,z) with zero yaw; SLAM starts at (0,0).
+    # Do not realign truth with the estimated TF being evaluated.
+    target = (goal[0]+meta['spawn'][0], goal[1]+meta['spawn'][1])
+    sample = min(trajectory, key=lambda p: abs(p[3]-result_time), default=None)
+    if sample is None or not abs(sample[3]-result_time) <= .1:
+        raise ValueError(f'no simulator truth within 100 ms of result at {result_time:.3f} s')
+    return dist(goal[:2], result_pose[:2]), dist(target, sample[:2])
 
 
 def check_collisions(trajectory_poses, meta, footprint):

@@ -5,7 +5,6 @@ import json
 from math import asin, atan2, cos, hypot, pi, radians, sin, tan
 import os
 from pathlib import Path
-import signal
 import subprocess
 import tempfile
 import time
@@ -20,6 +19,8 @@ from sensor_msgs.msg import CameraInfo, Image, Imu, LaserScan
 from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformListener
+
+from launch_health import LaunchHealth
 
 SIM = Path(__file__).resolve().parents[1]
 TIERS = ('tier1_thin_legs', 'tier2_floor_clutter', 'tier3_dynamic_humans', 'tier4_extreme_lab')
@@ -233,26 +234,23 @@ def run(tier):
     cmd = ['ros2', 'launch', str(SIM / 'launch/sim_world.launch.py'), 'tier:='+tier,
            'gui:=false', 'seed:=0', f'camera_pitch_deg:={pitch}', 'skid_noise:=1.0']
     node = Capture()
-    with tempfile.TemporaryFile(mode='w+') as log:
+    with tempfile.NamedTemporaryFile(prefix='sensors_', suffix='.log', delete=False) as log:
+        print('  log', log.name, flush=True)
+        health = LaunchHealth(log.name)
         proc = subprocess.Popen(cmd, start_new_session=True, stdout=log, stderr=subprocess.STDOUT,
                                 env=dict(os.environ, IGN_PARTITION=f'm1_{os.getpid()}_{tier}'))
         try:
             deadline = time.monotonic()+90
             while node.now < 12:
                 if proc.poll() is not None or time.monotonic() > deadline:
-                    log.seek(0)
-                    raise RuntimeError(f'{tier} stopped at {node.now}s\n{log.read()[-3500:]}')
+                    raise RuntimeError(f'{tier} stopped at {node.now}s; see {log.name}')
+                health.check()
                 rclpy.spin_once(node, timeout_sec=.2)
         finally:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-                try:
-                    proc.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
-            node.destroy_node()
-        assert proc.returncode == 0, f'launch exited {proc.returncode}'
+            try:
+                health.stop(proc)
+            finally:
+                node.destroy_node()
     node.health(radians(pitch))
     if tier == TIERS[1]:
         node.floor(meta)

@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from sim.eval.metrics import (check_collisions, dynamic_ghost_ratio, floor_clutter_recall,
+from sim.eval.metrics import (check_collisions, dynamic_ghost_ratio, floor_clutter_recall, goal_errors,
                               thin_leg_recall, wall_accuracy_p95)
 
 
@@ -52,3 +52,15 @@ def test_oriented_collisions_and_moving_actor(scene):
     poses = [(1.81, 0, 0), (1.81, 0, np.pi/2), (0, 1, 0), (.525, .225, 0)]
     assert check_collisions(poses, meta, footprint) == [0, 2, 3]
     assert check_collisions([(0, 0, 0, 0), (0, 0, 0, 2)], meta, footprint) == [1]
+
+
+def test_nav2_success_can_still_miss_the_world_target():
+    # A perfect map TF and a later good pose must not hide drift at action completion.
+    goal = (1., 2., 0.)
+    path = [(-1.20, 2., 0., 3.01), (-1., 2., 0., 3.2)]
+    meta = {'spawn': [-2, 0, 0]}
+    assert goal_errors(goal, goal, 3., path, meta) == pytest.approx((0., .20))
+    assert goal_errors(goal, goal, 3.2, path, meta) == pytest.approx((0., 0.))
+    for missing in ([], [path[1]]):
+        with pytest.raises(ValueError, match='truth'):
+            goal_errors(goal, goal, 3., missing, meta)
