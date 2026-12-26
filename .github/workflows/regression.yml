@@ -1,0 +1,54 @@
+name: Offline regression
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  humble:
+    runs-on: ubuntu-24.04
+    container: ros:humble-ros-base-jammy
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Humble build and test dependencies
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git libopencv-dev nlohmann-json3-dev python3-venv python3-scipy \
+            python3-opencv python3-pytest ros-humble-ament-cmake-gtest \
+            ros-humble-nav2-msgs ros-humble-robot-localization ros-humble-slam-toolbox \
+            ros-humble-tf2-geometry-msgs ros-humble-twist-mux
+          python3 -m venv --system-site-packages /tmp/web-test
+          /tmp/web-test/bin/python -m pip install -r web/backend/requirements-test.txt
+      - name: Build and test without hardware or motion
+        shell: bash
+        run: |
+          source /tmp/web-test/bin/activate
+          bash tools/check.sh
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: web/frontend
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Verify the exact offline bundle, including untracked assets
+        run: |
+          npm run build
+          git diff --exit-code HEAD -- dist
+          test -z "$(git ls-files --others --exclude-standard -- dist)"
