@@ -31,6 +31,8 @@ jobs:
         shell: bash
         run: |
           source /tmp/web-test/bin/activate
+          # Only this bind-mounted checkout: the runner and container have different UIDs.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$(pwd -P)"
           bash tools/check.sh
   frontend:
     runs-on: ubuntu-24.04
