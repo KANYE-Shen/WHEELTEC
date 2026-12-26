@@ -19,7 +19,7 @@
 | 2D LiDAR (`ls_N10Plus`) | `1a86:55d4` (`Bus 001 Dev 005/007`) | `cdc_acm` → `/dev/ttyACM0` | `/dev/wheeltec_lidar` | 10 Hz, 540 束, 360°（配置屏蔽 `150°–180°` 30° 后盲区） |
 | STM32 底盘 (+板载 IMU) | `1a86:55d4` (`Bus 001 Dev 005/007`) | `cdc_acm` → `/dev/ttyACM1` | `/dev/wheeltec_controller` | `mini_4wd` 四驱滑移 + `/odom` + `/imu/data_raw` |
 
-**USB 2.0 带宽警告**：当前全部 5 个外设同挂在 Bus 001 (480M Hub)，Bus 002 (USB 3.1 5G) 空置。实车 Astra 务必配 `depth_width:=320 depth_height:=240 depth_fps:=15 color_fps:=15 uvc_camera_format:=mjpeg enable_ir:=false enable_point_cloud:=false`。
+**USB 2.0 带宽与版本差异**：采集时 5 个外设共用 Bus 001（480M Hub），Bus 002（USB 3.1 5G）空置。原建议的 15 Hz 仍用于仿真；`7438c35` 针对板上 UVC 模式改为[请求深度 320×240、彩色 640×480 MJPEG，均 30 Hz](../robot/launch/robot_stack.launch.py)，关闭 IR 与原生点云。请求值不等于实测值。复查设备链接、实际协商格式、两路独立帧率、时间戳和丢帧，不能用网页显示帧率推算传感器吞吐。
 
 ## 3. 真实物理尺寸与 TF 外参（来自 `mini_4wd_robot.urdf` / `robot_model.yaml` / `param_mini_4wd.yaml`）
 
@@ -35,4 +35,4 @@
 
 - **BPU 模型 (`~/config/` & `/opt/tros/humble`)**：`yolov8segworkconfig.json`、`yolov8workconfig.json`、`multitask_body_head_face_hand_kps_960x544.hbm`、`tros-humble-mono2d-body-detection`、`tros-humble-hobot-mot`、`tros-humble-hobot-codec`、`tros-humble-hobot-shm`
 - **厂商包 (`~/wheeltec_ros2/src/`)**：`turn_on_wheeltec_robot`、`ros2_astra_camera-master`、`wheeltec_robot_nav2`（原生支持 `use_composition:=True`）、`wheeltec_robot_slam`、`wheeltec_robot_urdf`、`auto_relocalization`（向量化距离场 1–3s 全局重定位）、`laser_filters`、`robot_localization`、`lslidar_driver`
-- **APT 镜像可直接安装（ARM64 `mirrors.ustc.edu.cn`）**：`ros-humble-twist-mux`、`ros-humble-spatio-temporal-voxel-layer`、`ros-humble-pointcloud-to-laserscan`
+- **采集时的 APT 候选包（ARM64 `mirrors.ustc.edu.cn`）**：`ros-humble-twist-mux`、`ros-humble-spatio-temporal-voxel-layer`、`ros-humble-pointcloud-to-laserscan`
