@@ -131,19 +131,18 @@ class Explorer(Node):
         # Keep /map immutable, including when restoring the overlay without a new SLAM update.
         msg = self.map_msg
         traffic = self.planner.traffic(self.g, self.now()) if self.home else None
-        pose = self.pose() if self.recovery_level else None
-        if traffic is not None or pose:
+        if traffic is not None:
             msg = OccupancyGrid(header=msg.header, info=msg.info, data=msg.data[:])
             routes = np.frombuffer(msg.data, np.int8).reshape(self.g.shape)
-            if traffic is not None:
-                lane = (traffic < STOP_CLEARANCE) & (routes >= 0) & (routes < 50)
-                cost = np.minimum(80, (STOP_CLEARANCE-traffic[lane])*350).astype(np.int8)
-                routes[lane] = np.maximum(routes[lane], cost)
-            if pose:
+            lane = (traffic < STOP_CLEARANCE) & (routes >= 0) & (routes < 50)
+            if self.recovery_level and (pose := self.pose()):
+                # Relax only the synthetic traffic cost, never the underlying map.
                 x, y = self.g.cells(*pose[:2])
                 v, u = np.ogrid[:routes.shape[0], :routes.shape[1]]
                 d2 = ((u-x)**2+(v-y)**2)*self.g.res**2
-                routes[(d2 <= .35**2) & ((routes < 85) | (d2 <= .18**2))] = 0
+                lane &= d2 > .35**2
+            cost = np.minimum(80, (STOP_CLEARANCE-traffic[lane])*350).astype(np.int8)
+            routes[lane] = np.maximum(routes[lane], cost)
         self.routes.publish(msg)
 
     def floor(self, msg):
@@ -186,6 +185,8 @@ class Explorer(Node):
         data = dict(state=self.state, reason=self.reason, target=self.target,
                     recovery_level=self.recovery_level, decision=self.last_decision_zh,
                     gaze_count=self.gazes, saved_prefix=self.saved)
+        if self.reason == 'waiting for clearance':
+            data['wait_cause'] = self.plan.wait_cause
         for key in ('coverage_ratio', 'astra_coverage_ratio', 'frontier_count', 'uncovered_count', 'plan_ms'):
             data[key] = getattr(self.plan, key, 0)
         self.status.publish(String(data=json.dumps(data, ensure_ascii=False)))
@@ -225,7 +226,8 @@ class Explorer(Node):
             if state == 'SAVING':
                 decision = '正在保存地图和位姿图' if reason == 'operator save' else decision+'，正在保存地图和位姿图'
             elif state == 'COMPLETED' and self.saved:
-                decision = '地图和位姿图已保存：'+self.saved
+                prefix = '' if reason == 'operator save' else decision+'，'
+                decision = prefix+'地图和位姿图已保存：'+self.saved
         self.last_decision_zh = decision
         self.event = dict(level=level, tag=tag, msg=decision)
         self.report()
@@ -634,7 +636,10 @@ class Explorer(Node):
                 relax_level=min(self.recovery_level, 2))
             self.latency.publish(Float64(data=self.plan.plan_ms))
             if self.plan.kind == 'WAIT':
-                self.transition('EXPLORING', 'waiting for clearance')
+                why = {'near': '近处有疑似行人', 'detour': '绕行路线受阻',
+                       'crossing': '穿越通道受阻', 'deferred': '候选目标暂时被屏蔽'}
+                self.transition('EXPLORING', 'waiting for clearance',
+                                decision=why[self.plan.wait_cause]+'，等待重评')
                 return
             if self.plan.kind != 'DONE':
                 state = 'GAZING' if self.plan.kind == 'GAZE' else 'EXPLORING'

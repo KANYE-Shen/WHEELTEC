@@ -190,7 +190,8 @@ def test_detour_uses_open_end_of_track_and_keeps_wall_crossing_available():
     p.pedestrians = {(x0*scale, y0*scale): 4.}
     assert not p._person_near_robot(POSE, 4.)
     assert p._busy_crossing(POSE, plan.target, 4.)
-    assert p.plan_next_target(grid, G, POSE, seen, 4.).kind == 'WAIT'
+    wait = p.plan_next_target(grid, G, POSE, seen, 4.)
+    assert wait.kind == 'WAIT' and wait.wait_cause == 'detour'
     p.pedestrians = {(-1.5, 0.): 4.1}
     assert p.plan_next_target(grid, G, POSE, seen, 4.1).kind == 'TRANSIT'
 
@@ -247,7 +248,8 @@ def test_stage_then_dash_to_opposite_curb_before_distant_view():
     assert hypot(*np.subtract(dash.target[:2], stage.target[:2])) <= 1.45
     p.pedestrians = {(1.25, .8): 3.}
     assert not p._person_near_robot(stage.target, 3.)
-    assert p.plan_next_target(grid, G, stage.target, seen, 3.).kind == 'WAIT'
+    wait = p.plan_next_target(grid, G, stage.target, seen, 3.)
+    assert wait.kind == 'WAIT' and wait.wait_cause == 'crossing'
     assert p.plan_next_target(grid, G, dash.target, seen, 4.).kind == 'FRONTIER'
 
 
@@ -292,12 +294,23 @@ def test_live_person_blocks_departure_even_without_established_track(departure_s
     p = Planner()
     p.pedestrians = {(.94, 0.): 0.}
     wait = p.plan_next_target(grid, G, POSE, seen, .89)
-    assert wait.kind == 'WAIT' and wait.target is None
+    assert wait.kind == 'WAIT' and wait.target is None and wait.wait_cause == 'near'
     assert p.plan_next_target(grid, G, POSE, seen, .90).kind == kind
     p.pedestrians = {(0., 1.5): 1.}
     assert p.plan_next_target(grid, G, POSE, seen, 1.).kind == kind
     p.pedestrians = {(0., 1.5): 1.1}
     assert p.plan_next_target(grid, G, POSE, seen, 1.1).kind == kind
+
+
+def test_deferred_is_not_reported_as_live_traffic_or_completion():
+    grid = np.zeros(G.shape, np.int8)
+    seen = np.ones_like(grid, np.uint8)
+    p = Planner()
+    p.deferred = [(0., 0., 3.)]
+    wait = p.plan_next_target(grid, G, POSE, seen, 2.)
+    assert wait.kind == 'WAIT' and wait.wait_cause == 'deferred'
+    done = p.plan_next_target(grid, G, POSE, seen, 3.)
+    assert done.kind == 'DONE' and not done.wait_cause
 
 
 def test_detour_requires_pedestrian_clearance_at_lane_and_stop():

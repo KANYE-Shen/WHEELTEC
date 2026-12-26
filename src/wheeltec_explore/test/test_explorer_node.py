@@ -66,6 +66,8 @@ def test_budget_saves_both_artifacts_despite_missing_action_result(node, accepte
     graph.set_result(SerializePoseGraph.Response(result=SerializePoseGraph.Response.RESULT_SUCCESS))
     node.tick()
     assert node.state == 'COMPLETED' and node.saved == node.prefix
+    assert node.reason == 'time budget'
+    assert '时间已到' in node.last_decision_zh and node.prefix in node.last_decision_zh
     assert not node.planner.failures
 
 
@@ -93,6 +95,24 @@ def test_navigation_overlay_preserves_fused_obstacles_and_unknown(node):
     data = node.routes.publish.call_args.args[0].data
     assert 65 <= data[1] <= 80 and (data[0], data[2], data[3]) == (-1, 100, 0)
     assert tuple(data[4:]) == (24, 0)
+
+
+def test_recovery_relaxes_only_the_temporary_traffic_penalty(node):
+    msg = OccupancyGrid()
+    msg.info.width, msg.info.height, msg.info.resolution = 10, 1, .05
+    msg.data = [-1, 100, 65, 0, 32, -1, 100, 0, 0, 0]
+    original = list(msg.data)
+    node.cover, node.routes = Mock(), Mock()
+    node.planner.traffic = Mock(return_value=np.zeros((1, 10)))
+    node.recovery_level = 2
+    node.on_map(msg)
+    data = node.routes.publish.call_args.args[0].data
+    assert list(data[:7]) == original[:7]
+    assert data[9] > 0
+    assert list(msg.data) == original
+    node.planner.traffic.return_value = None
+    node.publish_routes()
+    assert list(node.routes.publish.call_args.args[0].data) == original
 
 
 def test_arrival_defers_alignment_until_person_clears(node):

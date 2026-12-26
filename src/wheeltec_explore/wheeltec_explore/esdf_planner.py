@@ -123,6 +123,7 @@ class Plan:
     frontier_count: int
     uncovered_count: int
     plan_ms: float
+    wait_cause: str = ''
 
 
 def pedestrian_centres(ranges, angles):
@@ -354,14 +355,15 @@ class Planner:
         fronts = components(free & (cv2.dilate(unknown.astype(np.uint8), K3) > 0), self.min_frontier)
         gaps = components(band & ~unknown & (seen == 0), self.min_uncovered)
 
-        def result(kind, target=None):
-            return Plan(kind, target, known, ratio, len(fronts), len(gaps), (perf_counter()-start)*1000)
+        def result(kind, target=None, *, wait_cause=''):
+            return Plan(kind, target, known, ratio, len(fronts), len(gaps),
+                        (perf_counter()-start)*1000, wait_cause)
 
         rx, ry = g.cells(*pose[:2])
         u, v = round(rx), round(ry)
         # A single live detection matters even before a track has formed.
         if self._person_near_robot(pose, now):
-            return result('WAIT')
+            return result('WAIT', wait_cause='near')
         traffic = self.traffic(g, now)
         if (self.gaze_enabled and not yield_gaze and g.inside(u, v) and esdf[v, u] >= .21
                 and (traffic is None or traffic[v, u] >= STOP_CLEARANCE)):
@@ -458,7 +460,7 @@ class Planner:
                     via = self._detour(g, u, v, col, row, safe, esdf, traffic)
                     if via:
                         if self._busy_crossing(pose, via, now):
-                            return result('WAIT')
+                            return result('WAIT', wait_cause='detour')
                         return result('TRANSIT', via)
                 if (direct and not cross) or not (yield_gaze or self._busy_crossing(pose, goal, now)):
                     return result(kind, goal)
@@ -473,8 +475,8 @@ class Planner:
                                          rows[local], cols[local], merit[local], esdf, blocked)
                     if recheck:
                         return result('RECHECK', recheck[1])
-                return result('WAIT')
-        return result('WAIT' if self.deferred else 'DONE')
+                return result('WAIT', wait_cause='crossing')
+        return result('WAIT', wait_cause='deferred') if self.deferred else result('DONE')
 
     @staticmethod
     def _view(kind, clusters, near, far, eligible, g, rows, cols, merit, esdf, blocked):
