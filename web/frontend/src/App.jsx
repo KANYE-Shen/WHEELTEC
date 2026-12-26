@@ -8,7 +8,7 @@ const directions = { w: '前进 (W)', a: '左转 (A)', s: '后退 (S)', d: '右�
 const metric = n => Number.isFinite(n) ? n.toFixed(2) + ' m' : '—';
 
 const preflightChecks = [
-  ['tf', 'TF 坐标树'], ['lidar', '激光雷达'], ['camera', 'Astra 深度相机'], ['nav2', 'Nav2 导航栈'],
+  ['tf', 'TF 坐标树'], ['lidar', '激光雷达'], ['camera', 'Astra 彩色流'], ['nav2', 'Nav2 导航接口'],
   ['battery', '动力电池'], ['clock', '系统时钟'], ['disk', '存储空间'], ['dds', 'DDS 热点隔离'],
 ];
 
@@ -38,7 +38,7 @@ function Preflight({ telemetry: t, ready, send }) {
           <dt>{label}</dt><dd>{check?.detail || '自检中…'}</dd>
         </div>;
       })}</dl>
-      <p>开机已自动隔离 WiFi 组播并清理残留锁；时钟采用无感偏移对齐，严禁建图中途跳变系统时间。</p>
+      <p>重整只重启本控制台管理的服务。请先停车并停止任务；建图中不要修改系统时间。</p>
       <div className="actions"><button className="accent" disabled={!ready || healing} onClick={heal}>
         {healing ? '正在重整自愈…' : '一键自愈重整（不移动底盘）'}
       </button></div>
@@ -55,7 +55,7 @@ const EXPLORE_STATE_ZH = {
   RECOVERING: '智能脱困中',
   RETURNING: '返航中',
   SAVING: '保存地图中',
-  COMPLETED: '建图完成',
+  COMPLETED: '本轮结束',
   STOPPED: '已停止',
 };
 
@@ -225,16 +225,7 @@ export default function App() {
     const connection = connectRobot(patch => {
       if (patch.notice) return setNotice(patch.notice);
       if (patch.connected === false) setCamera(false);
-      update(old => {
-        if (patch.connected === false) return patch;
-        // Ignore a pre-reset bitmap that finished decoding after the operator cleared it.
-        if (patch.map && patch.map.revision <= old.clearedRev) return old;
-        // A normal PNG can still be decoding when its first telemetry packet arrives.
-        const revision = old.map?.revision;
-        if (patch.telemetry?.map_rev > revision && old.telemetry?.map_rev > revision)
-          return { ...old, ...patch, map: null, clearedRev: revision };
-        return { ...old, ...patch };
-      });
+      update(old => patch.connected === false ? patch : { ...old, ...patch });
     });
     send.current = connection.send;
     return connection.close;
@@ -265,10 +256,6 @@ export default function App() {
   const command = (type, values={}) => send.current({type, ...values});
   function resetMap() {
     command('reset_map');
-    update(old => ({
-      ...old, map: null,
-      clearedRev: Math.max(old.map?.revision ?? 0, old.telemetry?.map_rev ?? 0),
-    }));
   }
   const toggleStop = () => command('estop', {engaged: !t?.estop});
   useEffect(() => {
@@ -288,7 +275,11 @@ export default function App() {
     command(kind === 'navigate' ? 'goal' : 'initialpose', {x, y, yaw});
     setTool('navigate');
   }
-  const exploreLabel = EXPLORE_STATE_ZH[explore.state] || explore.state || '阶段一';
+  const outcome = explore.state === 'COMPLETED' && {
+    'time budget': '时间已到', 'operator save': '手动保存', 'return blocked': '返航受阻',
+    'inspection complete': '巡检结束', returned: '已返航',
+  }[explore.reason];
+  const exploreLabel = outcome || EXPLORE_STATE_ZH[explore.state] || explore.state || '阶段一';
   const navLabel = ready && !mapping ? (NAV_STATUS_ZH[nav.status] || nav.status || '待命') : '阶段二';
   const hintText = selected === 'pan'
     ? '按住拖动可平移地图 · 滚轮缩放'

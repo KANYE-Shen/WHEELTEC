@@ -5,7 +5,6 @@ export function connectRobot(onUpdate) {
   let cameraUrl = null;
   let mapBitmap = null;
 
-
   const connect = () => {
     if (closed) return;
     let mapRevision = 0;
@@ -31,6 +30,12 @@ export function connectRobot(onUpdate) {
           const modeLabel = msg.switched?.mode === 'mapping' ? '建图模式' : '定位导航模式';
           const text = msg.error || (msg.snapshot ? '已保存飞行快照：' + msg.snapshot : '已切换至' + modeLabel);
           onUpdate({ notice: text });
+        } else if (msg.map_ready === false) {
+          // The server confirms a reset or switch for every viewer. Discard late PNGs.
+          mapRevision = Math.max(mapRevision, msg.map_rev);
+          mapBitmap?.close();
+          mapBitmap = null;
+          onUpdate({ telemetry: msg, map: null });
         } else onUpdate({ telemetry: msg });
         return;
       }

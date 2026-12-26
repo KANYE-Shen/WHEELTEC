@@ -208,7 +208,7 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
     </div>
     <div className="map-stage">
       <canvas ref={canvasRef} onPointerDown={pointerDown} onPointerMove={pointerMove}
-        onPointerUp={pointerUp} onPointerCancel={pointerUp} onWheel={event => {
+        onPointerUp={pointerUp} onPointerCancel={() => { drag.current = null; setPreview(null); }} onWheel={event => {
           event.preventDefault(); zoom(event.deltaY < 0 ? 1.12 : .89);
         }} aria-label="占用栅格地图画布" />
       {!map?.bitmap && <div className="map-empty"><div className="map-empty-mark"><Crosshair size={24} /></div>
