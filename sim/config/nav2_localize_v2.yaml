@@ -47,7 +47,9 @@ global_costmap:
           observation_persistence: 0.0
           clear_after_reading: true
       inflation_layer:
-        inflation_radius: 0.34
+        inflation_radius: 0.36  # Cover the same approach band as the local layer.
+        # At the local footprint corner: lane history < obstacle cost < moving person.
+        cost_scaling_factor: 2.1
 controller_server:
   ros__parameters:
     goal_checker:
@@ -55,6 +57,9 @@ controller_server:
       yaw_goal_tolerance: 0.12
     FollowPath:
       rotate_to_goal_heading: true  # RotationShim owns yaw; RPP reversing disables heading rotation.
+      # Align on a new path before a tight turn; 0.20 rad is ~10 cm at 0.5 m.
+      angular_dist_threshold: 0.20
+      angular_disengage_threshold: 0.20
       rotate_to_heading_angular_vel: 1.20
       max_angular_accel: 3.5
       desired_linear_vel: 0.45

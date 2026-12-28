@@ -222,10 +222,14 @@ class Explorer(RouteMap):
 
     def yield_to_person(self, msg):
         if self.reason != 'pedestrian':
-            # Avoid reissuing the same interrupted stop on every pass of a pedestrian.
-            # Preserve the first departure, which has a restricted set of observed exits.
+            # A pedestrian at departure does not invalidate a distant frontier.
+            # Keep the usual deferral at the stop, and the restricted first exit.
             if self.state == 'EXPLORING' and self.target and self.planner.visits:
-                self.planner.deferred.append((*self.target[:2], self.now()+self.stuck))
+                distance = hypot(self.target[0]-self.last_pose[0], self.target[1]-self.last_pose[1])
+                if self.reason != 'FRONTIER' or distance <= self.planner.far:
+                    self.planner.deferred.append((*self.target[:2], self.now()+self.stuck))
+            elif self.state == 'GAZING' and self.target:
+                self.planner.record_gaze(self.target, self.now())
             self.cancel()
             self.transition('EXPLORING', 'pedestrian', decision=msg, level='warn')
 
@@ -234,6 +238,7 @@ class Explorer(RouteMap):
             self.events.publish(String(data=json.dumps(self.event, ensure_ascii=False)))
             self.last_event = self.event
         data = dict(state=self.state, reason=self.reason, target=self.target,
+                    nav_started=self.sent if self.action and self.translating and not self.canceling else None,
                     recovery_level=self.recovery_level, decision=self.last_decision_zh,
                     gaze_count=self.gazes, saved_prefix=self.saved,
                     clearance_m=self.plan.clearance_m if self.plan else self.options['safe_clearance_m'],
@@ -241,7 +246,7 @@ class Explorer(RouteMap):
                     candidate_count=self.plan.candidate_count if self.plan else None)
         if self.reason == 'waiting for clearance':
             data['wait_cause'] = self.plan.wait_cause
-        for key in ('coverage_ratio', 'astra_coverage_ratio', 'frontier_count', 'uncovered_count', 'plan_ms'):
+        for key in ('coverage_ratio', 'astra_coverage_ratio', 'frontier_count', 'uncovered_count', 'plan_ms', 'gain_m2'):
             data[key] = getattr(self.plan, key, 0)
         self.status.publish(String(data=json.dumps(data, ensure_ascii=False)))
         if (pose := self.pose()):
@@ -431,6 +436,7 @@ class Explorer(RouteMap):
             goal.target_yaw = turn
             goal.time_allowance = Duration(seconds=self.goal_timeout).to_msg()
         self.sent_pose = self.last_pose = pose
+        self.initial_turn = 0. if self.translating else None
         self.progress = self.sent = self.now()
         self.action = client.send_goal_async(goal)
         angle = turn*180/pi
@@ -451,8 +457,9 @@ class Explorer(RouteMap):
         else:
             name = {'FRONTIER': '前沿', 'COVERAGE': '补扫', 'TRANSIT': f'中转（净空 ≥{TRANSIT_CLEARANCE*100:.0f} cm）',
                     'RECHECK': '复查'}[reason]
+            gain = f'预计可新扫 {self.plan.gain_m2:.2f} m²，' if self.plan.gain_m2 else ''
             msg = (f'选定{name}目标 ({target[0]:.2f}, {target[1]:.2f})，'
-                   f'待探边界 {self.plan.frontier_count} 处，规划耗时 {self.plan.plan_ms:.0f}ms')
+                   f'{gain}待探边界 {self.plan.frontier_count} 处，规划耗时 {self.plan.plan_ms:.0f}ms')
         self.transition(state, reason, target, decision=msg, tag='凝视' if state == 'GAZING' else '探索')
 
     def reset_recovery(self):
@@ -545,6 +552,13 @@ class Explorer(RouteMap):
                             if self.translating else abs(remainder(pose[2]-self.last_pose[2], 2*pi)))
                 if movement >= .08:
                     self.last_pose, self.progress = pose, now
+                    self.initial_turn = None
+                elif self.initial_turn is not None:
+                    # Before the first 8 cm, RotationShim can be turning in place.
+                    # Count only new net rotation; rocking back cannot buy more time.
+                    turn = abs(remainder(pose[2]-self.sent_pose[2], 2*pi))
+                    if turn >= self.initial_turn+.08:
+                        self.initial_turn, self.progress = turn, now
             if now-self.sent >= self.goal_timeout or now-self.progress >= self.stuck:
                 self.cancel()
             return
@@ -595,7 +609,9 @@ class Explorer(RouteMap):
             if not self.reject_count or hypot(pose[0]-self.reject_origin[0], pose[1]-self.reject_origin[1]) >= .10:
                 self.reject_origin, self.reject_count = pose, 0
             self.reject_count += 1
-            if self.reject_count >= 2 and self.grid is not None:
+            # At L3 a further escalation only restarts the counter and clears
+            # the global map again. Let the existing repeated-reject delay apply.
+            if self.reject_count >= 2 and self.grid is not None and self.recovery_level < 3:
                 self.escalate(f'连续 {self.reject_count} 次导航快速中止，请查看定位和规划日志', now)
                 return
             self.planner.deferred.append((*self.target[:2], now+6.))
@@ -671,7 +687,8 @@ class Explorer(RouteMap):
             first = self.home[2] if not self.planner.visits and not self.recovery_level else None
             self.plan = self.planner.plan_next_target(
                 self.grid, self.g, pose, self.cover.seen, now, departure=first,
-                relax_level=min(self.recovery_level, 2))
+                relax_level=min(self.recovery_level, 2),
+                at_frontier=self.reason == 'observing' and self.plan.gain_m2 > 0.)
             self.latency.publish(Float64(data=self.plan.plan_ms))
             if self.plan.kind == 'WAIT':
                 why = {'near': '近处有疑似行人', 'detour': '绕行路线受阻',

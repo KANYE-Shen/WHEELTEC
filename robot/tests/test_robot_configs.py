@@ -266,6 +266,41 @@ def test_exploration_global_cost_field_and_approach_match():
         assert params(explore, 'controller_server')['FollowPath']['approach_velocity_scaling_dist'] == .60
 
 
+@pytest.mark.parametrize('folder,tag', [(CFG, 'rdk'), (SIM, 'v2')])
+@pytest.mark.parametrize('stage', ['explore', 'nav2_localize'])
+def test_lane_history_cannot_outweigh_a_close_corner(folder, tag, stage):
+    base = yaml.safe_load((folder/f'nav2_{tag}.yaml').read_text())
+    config = yaml.safe_load((folder/f'{stage}_{tag}.yaml').read_text())
+    grid, overlay = params(base, 'global_costmap'), params(config, 'global_costmap')
+    local = {**params(base, 'local_costmap'), **params(config, 'local_costmap')}
+    footprint = np.abs(yaml.safe_load(grid['footprint']))
+    sweep = np.linalg.norm(footprint + local['footprint_padding'], axis=1).max()
+    inscribed = footprint.min() + overlay['footprint_padding']
+    layer = {**grid['inflation_layer'], **overlay['inflation_layer']}
+    assert inscribed < sweep < layer['inflation_radius']
+    # A bend already in the local inflation field must also cost the global route.
+    assert layer['inflation_radius'] >= local['inflation_layer']['inflation_radius']
+    # Humble InflationLayer and non-trinary StaticLayer, both in costmap units.
+    cost = int(252*np.exp(-layer['cost_scaling_factor']*(sweep-inscribed)))
+    assert int(.80*254) < cost < int(.98*254)  # remembered lane < corner < moving segment
+
+
+@pytest.mark.parametrize('folder,tag', [(CFG, 'rdk'), (SIM, 'v2')])
+@pytest.mark.parametrize('stage', ['explore', 'nav2_localize'])
+def test_align_before_tracking_a_tight_bend(folder, tag, stage):
+    base = yaml.safe_load((folder/f'nav2_{tag}.yaml').read_text())
+    config = yaml.safe_load((folder/f'{stage}_{tag}.yaml').read_text())
+    follow = {**params(base, 'controller_server')['FollowPath'],
+              **params(config, 'controller_server')['FollowPath']}
+    # Humble RotationShim defaults: 45 degrees at 0.5 m. At a recorded
+    # 0.272 rad bend RPP repeatedly predicted an overlap after just 15 cm.
+    enter = follow.get('angular_dist_threshold', .785)
+    leave = follow.get('angular_disengage_threshold', .785)
+    assert 0 < leave <= enter < .272
+    assert follow.get('forward_sampling_distance', .5)*np.sin(leave) <= 2*params(base, 'local_costmap')['resolution']
+    assert follow['use_collision_detection']
+
+
 def test_cold_reload_uses_soft_routes_only_in_global_planner():
     for loc in (config('nav2_localize'), yaml.safe_load((SIM/'nav2_localize_v2.yaml').read_text())):
         global_map = params(loc, 'global_costmap')

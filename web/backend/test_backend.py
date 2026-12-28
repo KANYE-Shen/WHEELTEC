@@ -15,8 +15,8 @@ from unittest.mock import Mock, patch
 import cv2
 from builtin_interfaces.msg import Time
 from fastapi.testclient import TestClient
-from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
-from nav_msgs.msg import OccupancyGrid
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped, Twist
+from nav_msgs.msg import OccupancyGrid, Path as NavPath
 import numpy as np
 import pytest
 from rcl_interfaces.msg import Log
@@ -468,7 +468,7 @@ def test_logs_deduplicate_and_bound_history(tmp_path):
     assert data['diagnostics'] == {
         'min_scan_m': None, 'front_clear_m': None, 'rear_clear_m': None,
         'persons': 0, 'nearest_person_m': None, 'battery_v': None,
-        'cmd_vx': 0., 'cmd_wz': 0., 'blocked_reason': '',
+        'cmd_vx': None, 'cmd_wz': None, 'blocked_reason': '',
         'surface_status': 'floor_ok', 'surface_warning': ''}
 
 
@@ -514,6 +514,117 @@ def test_explore_and_filtered_rosout(tmp_path):
     assert [r['event'] for _, r in b.recorder.samples] == ['collision_prediction'] * 2
     RosBridge.on_rosout(node, Log(name='collision_monitor', level=30, msg='SlowdownZone'))
     assert b.logs[-1]['level'] == 'info' and b.logs[-1]['tag'] == '安全'
+
+
+def path_at(sec):
+    path = NavPath(poses=[PoseStamped(), PoseStamped()])
+    path.header.stamp.sec = sec
+    path.poses[1].pose.position.x = .2
+    return path
+
+
+def test_explore_plan_belongs_to_current_action_not_last_target(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    target = [.2, 0., 0.]
+
+    def report(start):
+        data = dict(state='EXPLORING', reason='FRONTIER', target=target, nav_started=start)
+        RosBridge.on_explore(b.ros, String(data=json.dumps(data)))
+        return json.loads(b.telemetry_json())['plan']
+
+    # The first (possibly only) short plan may beat the status on a different topic.
+    RosBridge.on_plan(b.ros, path_at(10))
+    assert report(10.) == report(10.) == [[0., 0.], [.2, 0.]]
+    b.record(None)
+    assert not report(None)  # Cancel pending; the explorer still holds its target.
+    assert b.recorder.samples[-1][1]['plan_stamp'] == 10.
+    assert '取消' in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+    RosBridge.on_plan(b.ros, path_at(11))
+    assert not report(None)
+    b.record(None)
+    assert b.recorder.samples[-1][1]['plan_stamp'] is None
+    assert not report(12.)  # Reissuing the same target cannot reuse the old path.
+    RosBridge.on_plan(b.ros, path_at(13))
+    RosBridge.on_plan(b.ros, path_at(11))
+    assert report(12.) == [[0., 0.], [.2, 0.]]
+
+
+def test_legacy_explore_plan_lifetime_and_localization(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    target = [.2, 0., 0.]
+
+    def report(state, reason, point):
+        data = dict(state=state, reason=reason, target=point)
+        RosBridge.on_explore(b.ros, String(data=json.dumps(data)))
+
+    with patch.object(b, 'failure'):
+        for status in [('EXPLORING', 'waiting for clearance', None), ('EXPLORING', 'observing', None),
+                       ('ALIGNING', 'face viewpoint', target), ('RECOVERING', 'clear', target),
+                       ('EXPLORING', 'action failed, replanning', None), ('STOPPED', 'operator stop', None)]:
+            report('EXPLORING', 'FRONTIER', target)
+            RosBridge.on_plan(b.ros, path_at(10))
+            assert json.loads(b.telemetry_json())['plan']
+            report(*status)
+            assert not json.loads(b.telemetry_json())['plan']
+            RosBridge.on_plan(b.ros, path_at(11))
+            assert not json.loads(b.telemetry_json())['plan']
+    report('RECOVERING', 'escape step', target)
+    assert not json.loads(b.telemetry_json())['plan']
+    RosBridge.on_plan(b.ros, path_at(12))
+    assert json.loads(b.telemetry_json())['plan']
+
+    b = app_bridge('localization', tmp_path)
+    b.ros.command('goal', dict(x=.2, y=0., yaw=0.))
+    RosBridge.on_plan(b.ros, path_at(13))
+    report('STOPPED', 'operator stop', None)
+    assert json.loads(b.telemetry_json())['plan']
+    b.ros.on_goal_result(SimpleNamespace(result=lambda: SimpleNamespace(status=5)))
+    RosBridge.on_plan(b.ros, path_at(14))
+    assert not json.loads(b.telemetry_json())['plan']
+
+
+def test_localization_hides_late_paths_during_cancel_and_after_resend(tmp_path):
+    b = app_bridge('localization', tmp_path)
+    b.ros.get_clock = lambda: Mock(now=lambda: Mock(to_msg=lambda: Time(sec=12)))
+    b.ros.command('goal', dict(x=.2, y=0., yaw=0.))
+    RosBridge.on_plan(b.ros, path_at(11))
+    assert not json.loads(b.telemetry_json())['plan']
+    RosBridge.on_plan(b.ros, path_at(12))
+    assert json.loads(b.telemetry_json())['plan']
+    b.ros.command('cancel', {})
+    RosBridge.on_plan(b.ros, path_at(13))
+    assert not json.loads(b.telemetry_json())['plan']
+
+
+def test_report_controller_prediction_only_for_the_blocked_path(tmp_path):
+    b = app_bridge('localization', tmp_path)
+    b.ros.command('goal', dict(x=.2, y=0., yaw=0.))
+    RosBridge.on_plan(b.ros, path_at(10))
+    RosBridge.on_rosout(b.ros, Log(name='controller_server', level=40,
+                        msg='RegulatedPurePursuitController detected collision ahead!'))
+    assert '碰撞' in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+    RosBridge.on_plan(b.ros, path_at(12))
+    assert '碰撞' not in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+
+
+def test_plan_without_recent_command_does_not_imply_motion(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.explore = dict(state='EXPLORING', target=[.2, 0., 0.], reason='FRONTIER', nav_started=9.)
+    RosBridge.on_plan(b.ros, path_at(10))
+    with patch('time.monotonic', return_value=10.) as clock:
+        cmd = Twist()
+        cmd.linear.x = .12
+        RosBridge.on_cmd_vel(b.ros, cmd)
+        assert json.loads(b.telemetry_json())['diagnostics']['cmd_vx'] == .12
+        clock.return_value += .51
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert diag['cmd_vx'] is None and diag['cmd_wz'] is None
+        assert '速度指令' in diag['blocked_reason']
+        b.record(None)
+        assert b.recorder.samples[-1][1]['diagnostics'] == diag
+        RosBridge.on_cmd_vel(b.ros, Twist())
+        diag = json.loads(b.telemetry_json())['diagnostics']
+        assert diag['cmd_vx'] == 0. and '为零' in diag['blocked_reason']
 
 
 def test_live_diagnostics_and_expiry(tmp_path):
@@ -945,7 +1056,9 @@ def test_clearance_subscription_and_threshold_change(tmp_path):
 def test_failure_records_tf_goal_and_command(tmp_path):
     b = app_bridge('mapping', tmp_path)
     b.telemetry['pose'] = [1., 2., .3]
-    b.diagnostics['cmd_vx'] = .12
+    cmd = Twist()
+    cmd.linear.x = .12
+    RosBridge.on_cmd_vel(b.ros, cmd)
     b.explore = dict(state='EXPLORING', target=[2., 3., 0.], reason='FRONTIER')
     RosBridge.on_rosout(b.ros, Log(name='controller_server', level=40,
                          msg='Exception in transformPose: Lookup would require extrapolation into the future.'))

@@ -87,6 +87,10 @@ NAV_WARNINGS = (
 )
 
 
+def stamp_seconds(stamp):
+    return (stamp.sec * 10**9 + stamp.nanosec) * 1e-9
+
+
 class Bridge:
     def __init__(self, ros, mode, map_dir, stack_cmd=None, active_map=None, use_sim_time=False,
                  require_posegraph=False):
@@ -110,13 +114,16 @@ class Bridge:
         self.telemetry = {'nav': {'status': 'IDLE'}, 'pose': None}
         self.explore = {}
         self.plan = []
+        self.plan_stamp = None
+        self.plan_blocked = False
+        self.last_cmd_rx = -math.inf
         self.estop = False
         self.logs = deque(maxlen=80)
         self.log_seq = 0
         self.last_event = None
         self.diagnostics = dict(min_scan_m=None, front_clear_m=None, rear_clear_m=None,
                                 persons=0, nearest_person_m=None, battery_v=None,
-                                cmd_vx=0., cmd_wz=0., blocked_reason='')
+                                cmd_vx=None, cmd_wz=None, blocked_reason='')
         self.last_imu = self.last_lift = -math.inf
         self.sim_tilt = deque(maxlen=5)
         self.stop_seq = 0
@@ -167,6 +174,7 @@ class Bridge:
     def record(self, pose, **extra):
         with self.lock:
             self.recorder.add(dict(pose=pose, nav=self.telemetry['nav'].copy(),
+                                   plan_stamp=self.plan_stamp if self._active_plan() else None,
                                    explore=self.explore, diagnostics=self._diagnostics_snapshot(),
                                    mode=self.mode, map_rev=self.map_rev, estop=self.estop, **extra),
                               timestamp=self.wall_time())
@@ -321,9 +329,31 @@ class Bridge:
         with self.lock:
             self.diagnostics.update(min_scan_m=nearest, front_clear_m=front, rear_clear_m=rear)
 
+    def _translation_target(self):
+        state = self.explore.get('state')
+        if state in ('EXPLORING', 'RETURNING') or (
+                state == 'RECOVERING' and self.explore.get('reason') == 'escape step'):
+            return self.explore.get('target')
+
+    def _active_plan(self):
+        if self.estop or not self.plan:
+            return []
+        if self.mode == 'localization':
+            nav = self.telemetry['nav']
+            start = nav.get('nav_started') if nav['status'] == 'NAVIGATING' else None
+        elif 'nav_started' in self.explore:
+            # /plan and /explore/status can arrive in either order for a short goal.
+            start = self.explore['nav_started']
+        else:
+            return self.plan if self._translation_target() else []
+        return self.plan if start is not None and self.plan_stamp >= start else []
+
     def _diagnostics_snapshot(self):
         d = self.diagnostics.copy()
-        if time.monotonic() - self.last_bpu_rx > 1.5:
+        now = time.monotonic()
+        if now - self.last_cmd_rx > .5:  # Match the mux input timeout; missing is not zero.
+            d.update(cmd_vx=None, cmd_wz=None)
+        if now - self.last_bpu_rx > 1.5:
             d.update(persons=0, nearest_person_m=None)
         person, front, nearest = d['nearest_person_m'], d['front_clear_m'], d['min_scan_m']
         if self.estop:
@@ -334,6 +364,14 @@ class Bridge:
             d['blocked_reason'] = f'防撞提示：前方雷达测距仅 {front:.2f} m'
         elif nearest is not None and nearest < .16:
             d['blocked_reason'] = f'最近雷达回波仅 {nearest:.2f} m，留意侧后方和拐角'
+        elif self.mode == 'mapping' and self._translation_target() and self.explore.get('nav_started', 0) is None:
+            d['blocked_reason'] = '正在取消当前导航'
+        elif self._active_plan() and not (d['cmd_vx'] or d['cmd_wz']):
+            if self.plan_blocked:
+                d['blocked_reason'] = '局部控制器预测到碰撞，已中止跟踪这条路径'
+            else:
+                d['blocked_reason'] = ('已有路径，暂无新速度指令' if d['cmd_vx'] is None
+                                       else '已有路径，当前速度指令为零')
         for key in ('min_scan_m', 'front_clear_m', 'rear_clear_m'):
             if d[key] is not None:
                 d[key] = round(d[key], 2)
@@ -348,7 +386,7 @@ class Bridge:
                     'mode': self.mode, 'map_rev': self.map_rev, 'map_ready': bool(self.map_frame),
                     'can_switch_mode': self.stack_cmd is not None,
                     'active_map': self.active_map,
-                    'explore': self.explore, 'plan': self.plan,
+                    'explore': self.explore, 'plan': self._active_plan(),
                     'logs': list(self.logs)[-40:], 'diagnostics': self._diagnostics_snapshot(),
                     'gaze': self.telemetry.get('gaze'), 'estop': self.estop,
                     'recorder': {'seconds': 60, 'samples': len(self.recorder.samples)}}
@@ -471,6 +509,7 @@ class Bridge:
             self.telemetry.update(pose=None, gaze=None, nav={'status': 'IDLE'})
             self.nav_ready = False
             self.last_scan_rx = self.last_cam_rx = self.last_bpu_rx = self._preflight_at = -math.inf
+            self.last_cmd_rx = -math.inf
             self.plan, self.explore = [], {}
             self.map_signature, self.map_frame = None, b''
             self.cold_boot_unmapped = self.mode == 'mapping' and not self.use_sim_time
@@ -714,6 +753,10 @@ class RosBridge(Node):
         b = self.bridge
         with b.lock:
             previous, b.explore = b.explore, status
+            # Older explorers have no action timestamp. Drop their cache at target changes.
+            if b.mode == 'mapping' and 'nav_started' not in status and (
+                    not b._translation_target() or status.get('target') != previous.get('target')):
+                b.plan = []
         if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level', 'wait_cause', 'target')):
             return
         state, reason = status.get('state'), status.get('reason')
@@ -765,6 +808,8 @@ class RosBridge(Node):
             if any(phrase in text for phrase in phrases):
                 self.bridge.add_log('warn', '导航', translation)
                 if 'collision ahead' in text:
+                    if node == 'controller_server' and 'detected collision ahead' in text:
+                        self.bridge.plan_blocked = True
                     self.bridge.record(self.bridge.telemetry.get('pose'), event='collision_prediction', detail=msg.msg[:360])
                 elif 'transform' in text or 'extrapolation' in text:
                     self.bridge.record(self.bridge.telemetry.get('pose'), event='tf_error', detail=msg.msg[:360])
@@ -787,6 +832,7 @@ class RosBridge(Node):
 
     def on_cmd_vel(self, msg):
         with self.bridge.lock:
+            self.bridge.last_cmd_rx = time.monotonic()
             self.bridge.diagnostics.update(cmd_vx=round(msg.linear.x, 2), cmd_wz=round(msg.angular.z, 2))
 
     def on_voltage(self, msg):
@@ -797,7 +843,13 @@ class RosBridge(Node):
         poses = msg.poses
         if len(poses) > 200:
             poses = poses[::math.ceil(len(poses)/200)]
-        self.bridge.plan = [[p.pose.position.x, p.pose.position.y] for p in poses]
+        stamp = stamp_seconds(msg.header.stamp)
+        b = self.bridge
+        with b.lock:
+            if b.plan and stamp < b.plan_stamp:
+                return
+            b.plan_stamp, b.plan_blocked = stamp, False
+            b.plan = [[p.pose.position.x, p.pose.position.y] for p in poses]
 
     def tick(self):
         now = self.get_clock().now().nanoseconds
@@ -836,13 +888,16 @@ class RosBridge(Node):
             goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
             goal.pose.pose.orientation.z = math.sin(yaw/2)
             goal.pose.pose.orientation.w = math.cos(yaw/2)
-            b.telemetry['nav'] = {'status': 'NAVIGATING', 'goal': [x, y, yaw]}
+            b.telemetry['nav'] = dict(status='NAVIGATING', goal=[x, y, yaw],
+                                      nav_started=stamp_seconds(goal.pose.header.stamp))
             b.record(b.telemetry.get('pose'), event='goal_sent')
             self.action.send_goal_async(goal, feedback_callback=self.on_feedback).add_done_callback(
                 self.on_goal_response)
             b.add_log('info', '导航', f'发送定点导航目标 ({x:.2f}, {y:.2f})')
         elif kind == 'cancel':
             self.cancel_requested = True
+            if b.telemetry['nav']['status'] == 'NAVIGATING':
+                b.telemetry['nav']['nav_started'] = None
             if self.goal_handle:
                 self.goal_handle.cancel_goal_async()
         elif kind == 'initialpose':

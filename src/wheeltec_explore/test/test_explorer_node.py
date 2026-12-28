@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import Future
 from unittest.mock import Mock
 
@@ -27,11 +28,66 @@ def node():
     n.action, n.goal_handle = Future(), Mock()
     n.canceling = False
     n.state, n.target = 'EXPLORING', (1., 0., 0.)
-    n.translating, n.sent = True, 0.
+    n.translating, n.sent, n.initial_turn = True, 0., 0.
     n.near_until = n.dwell = 0.
     n.planner = Planner()
     n.reject_count = 0
     return n
+
+
+def test_report_ties_a_path_to_the_current_translation_only(node):
+    node.event = node.plan = None
+    node.reason, node.last_decision_zh, node.saved = 'TRANSIT', '', ''
+    node.options = {'safe_clearance_m': .22}
+    node.gazes, node.sent = 0, 8.75
+    node.pose.return_value = None
+    node.status = Mock()
+
+    def start_stamp():
+        Explorer.report(node)
+        return json.loads(node.status.publish.call_args.args[0].data)['nav_started']
+
+    assert start_stamp() == 8.75
+    node.translating = False
+    assert start_stamp() is None
+    node.translating = True
+    node.cancel()
+    assert start_stamp() is None
+    node.action, node.canceling = None, False
+    assert start_stamp() is None
+
+
+@pytest.mark.parametrize('kind,gain,inspect', [
+    ('FRONTIER', 1., True), ('TRANSIT', 1., True), ('TRANSIT', 0., False),
+    ('COVERAGE', 0., False), ('GAZE', 0., False)])
+def test_only_arrival_on_a_survey_leg_offers_a_depth_look(node, kind, gain, inspect):
+    node.action, node.quadrants, node.next_plan = None, 0, 0.
+    node.reason, node.plan = 'observing', Mock(kind=kind, gain_m2=gain)
+    node.g, node.cover, node.latency, node.send = Mock(), Mock(), Mock(), Mock()
+    node.planner.plan_next_target = Mock(return_value=Mock(kind='FRONTIER', plan_ms=1.))
+    node.tick()
+    assert node.planner.plan_next_target.call_args.kwargs['at_frontier'] is inspect
+
+
+def test_navigation_counts_initial_turn_not_oscillation_or_wheel_stall(node):
+    node.stuck, node.goal_timeout, node.progress = 8., 30., 0.
+    node.sent_pose = node.last_pose = (0., 0., 3.)
+    # Like a RotationShim turn crossing pi, no translation yet.
+    node.monitor((.02, 0., -2.8), 4.)
+    node.monitor((.04, 0., -2.2), 8.)
+    assert not node.canceling and node.progress == 8.
+    node.monitor((.02, 0., -2.8), 12.)
+    node.monitor((.04, 0., -2.2), 16.)
+    assert node.canceling
+
+
+def test_navigation_requires_displacement_after_startup_turn(node):
+    node.stuck, node.goal_timeout, node.progress = 8., 30., 0.
+    node.monitor((.05, 0., .5), 2.)
+    node.monitor((.09, 0., .6), 4.)
+    assert node.progress == 4.  # Translation accumulates independently of yaw.
+    node.monitor((.09, 0., 1.5), 12.)
+    assert node.canceling
 
 
 def test_dropped_cancel_retries_once_and_releases(node):
@@ -82,6 +138,21 @@ def test_fast_rejects_pause_without_exhausting_targets(node):
     node.target = (1., 0., 0.)
     node.arrive((.06, 0., 0.), node.sent+.3, False)
     assert len(node.planner.failures) == 1 and node.reject_count == 0
+
+
+def test_fast_rejects_at_l3_use_existing_backoff_instead_of_clearing_again(node):
+    node.grid = np.zeros((1, 1), np.int8)
+    node.recovery_level = 3
+    node.publish_routes = Mock()
+    for i in range(3):
+        node.sent, node.target = i*1., (1., .6*i, 0.)
+        node.arrive(POSE, node.sent+.2, False)
+        assert node.state == 'EXPLORING'
+    assert node.dwell == pytest.approx(4.2)
+    assert len(node.planner.deferred) == 3
+    node.target, node.reason = (.3, 0., 0.), 'TRANSIT'
+    node.arrive(node.target, 6., True)
+    assert not node.recovery_level and not node.reject_count
 
 
 def test_navigation_overlay_preserves_fused_obstacles_and_unknown(node):
@@ -218,6 +289,27 @@ def test_yield_defers_a_survey_stop_not_the_initial_departure_or_a_turn(node, st
     assert node.canceling and node.reason == 'pedestrian' and node.target is None
     assert node.planner.deferred == ([(1., 0., 18.)] if delay else [])
     assert not node.planner.failures
+
+
+def test_pedestrian_at_departure_does_not_blacklist_a_distant_opening(node):
+    node.reason, node.target, node.stuck = 'FRONTIER', (4.48, -3.17, 1.), 8.
+    node.planner.visits.append((-.42, -1.51))
+    node.last_pose = (-.42, -1.51, -.4)
+    node.yield_to_person('行人')
+    assert node.canceling and not node.planner.deferred
+    node.reason, node.target = 'FRONTIER', (4.48, -3.17, 1.)
+    node.last_pose = (4., -3., 0.)
+    node.yield_to_person('行人')
+    assert node.planner.deferred == [(4.48, -3.17, 18.)]
+
+
+def test_interrupted_inspection_enters_cooldown_but_does_not_count(node):
+    node.state, node.reason, node.gazes = 'GAZING', 'GAZE', 0
+    node.translating = False
+    point = node.target[:2]
+    node.yield_to_person('行人')
+    assert node.planner.gazes[point] == node.now()+node.planner.cooldown
+    assert node.gazes == 0 and node.canceling
 
 
 def test_localization_refreshes_routes_without_new_static_maps():
