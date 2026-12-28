@@ -230,7 +230,7 @@ class PoseGraphMapFuserNode : public rclcpp::Node {
       for (auto pt : f.points) {
         auto q = cell(p.apply(.03 * pt.x, .03 * pt.y));
         if (q.inside(cv::Rect({}, size)))
-          evidence[index(q)].hit(frame);
+          evidence[index(q)].hit(frame, carve);
       }
       for (size_t i = 0; i < f.floor.size(); i++)
         ray(p, p.a + (i - 31.5) * 58.4 * CV_PI / (180 * 64), .65, f.floor[i],

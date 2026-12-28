@@ -15,6 +15,7 @@ import struct
 import subprocess
 import threading
 import time
+from uuid import uuid4
 
 import cv2
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -51,7 +52,7 @@ EXPLORE_REASONS = {
     'GAZE': '转向凝视确认细小障碍',
     'TRANSIT': '绕行动态走廊过渡点',
     'waiting for clearance': '前方空间受限或有行人，等待净空',
-    'planner rejected, waiting for clearance': '拐角起点紧贴膨胀区，规划受阻准备脱困',
+    'planner rejected, waiting for clearance': '导航快速中止，暂缓该目标并重新选点',
     'action failed, replanning': '当前路径受阻，重新规划新目标',
     'operator stop': '已手动停止自主建图',
     'inspection complete': '可达区域巡检结束',
@@ -73,11 +74,15 @@ SURFACE_WARNINGS = {
     'floor_ok': '',
 }
 ROSOUT_NODES = {'planner_server', 'controller_server', 'bt_navigator', 'collision_monitor',
-                'explorer_node', 'motion_gated_slam', 'astra_filter', 'map_fuser'}
+                'behavior_server', 'explorer_node', 'motion_gated_slam', 'astra_filter', 'map_fuser'}
 NAV_WARNINGS = (
-    (('starting point in lethal space',), '起点贴近代价地图膨胀致命区，等待清理代价地图/脱困'),
+    (('extrapolation into the future', 'unable to transform robot pose into global plan'),
+     '导航缺少对应时刻的坐标变换（TF），请检查定位更新与传感器时间戳'),
+    (('starting point in lethal space',), '规划起点落在不可通行区，请核对定位与代价地图'),
+    (('detected collision ahead',), '路径跟踪预测到碰撞，已中止当前跟踪'),
+    (('collision ahead - exiting spin',), '原地转向预测到碰撞，已中止旋转'),
     (('failed to create plan', 'failed to generate a valid path'), '路径规划未找到可行路线，切换候选目标'),
-    (('failed to make progress',), '小车在当前位置推进受阻（触发进度保护），准备重规划或退离'),
+    (('failed to make progress',), '小车在当前位置推进受阻，触发进度保护'),
     (('goal failed', 'aborting handle'), '当前子目标执行中断，交由探索器切换策略'),
 )
 
@@ -113,6 +118,7 @@ class Bridge:
                                 persons=0, nearest_person_m=None, battery_v=None,
                                 cmd_vx=0., cmd_wz=0., blocked_reason='')
         self.last_imu = self.last_lift = -math.inf
+        self.sim_tilt = deque(maxlen=5)
         self.stop_seq = 0
         self.handling_state = 'floor_ok'
         self.desk_edge = self.dirty_from_carry = False
@@ -127,6 +133,7 @@ class Bridge:
         self.last_compressed_camera = 0.0
         self.clients = set()
         self.recorder = Recorder()
+        self.snapshot_lock = threading.Lock()
         self.lock = threading.Lock()
 
     def _os_time(self):
@@ -160,10 +167,28 @@ class Bridge:
     def record(self, pose, **extra):
         with self.lock:
             self.recorder.add(dict(pose=pose, nav=self.telemetry['nav'].copy(),
-                                   map_rev=self.map_rev, estop=self.estop, **extra),
+                                   explore=self.explore, diagnostics=self._diagnostics_snapshot(),
+                                   mode=self.mode, map_rev=self.map_rev, estop=self.estop, **extra),
                               timestamp=self.wall_time())
 
+    def failure(self, reason):
+        self.record(self.telemetry.get('pose'), event='failure', event_id=uuid4().hex, failure=reason)
+
+        def save():
+            try:
+                path = self.snapshot()
+                self.add_log('info', '复盘', f'已保存失败前 60 秒内的轨迹：{path.name}')
+            except (OSError, ValueError) as exc:
+                self.add_log('warn', '复盘', f'失败快照保存失败：{exc}')
+
+        # Keep disk writes off the single ROS executor.
+        threading.Thread(target=save).start()
+
     def snapshot(self):
+        with self.snapshot_lock:
+            return self._write_snapshot()
+
+    def _write_snapshot(self):
         now = self.wall_time()
         path = self.recorder.snapshot(self.map_dir, now=now)
         # Recorder uses the OS clock for its filename even with an explicit sample cutoff.
@@ -237,14 +262,24 @@ class Bridge:
 
     def imu(self, msg):
         now = time.monotonic()
-        if now - self.last_imu < .1:
+        if not self.use_sim_time and now - self.last_imu < .1:
             return
         self.last_imu = now
         a, w = msg.linear_acceleration, msg.angular_velocity
         norm = math.hypot(a.x, a.y, a.z)
-        gravity = norm / 9.80665 if norm > 3. else norm
+        gravity = norm / 9.80665 if self.use_sim_time or norm > 3. else norm
         tilt = math.degrees(math.acos(min(1., abs(a.z) / max(norm, .001))))
-        carried = tilt > 16. or abs(gravity - 1.) > .22 or math.hypot(w.x, w.y) > .65
+        tilted = tilt > 16.
+        overload = gravity - 1.
+        if self.use_sim_time:
+            # At 50 Hz, use a rolling 100 ms vote instead of subsampling by wall time.
+            self.sim_tilt.append(tilted)
+            # A drive impulse can mimic both tilt and overload. Only vertical
+            # overload, loss of gravity or roll/pitch rate warrant an immediate stop.
+            if tilted:
+                overload = abs(a.z) / 9.80665 - 1.
+            tilted = sum(self.sim_tilt) >= 3
+        carried = tilted or max(overload, 1. - gravity) > .22 or math.hypot(w.x, w.y) > .65
         with self.lock:
             lifted = carried and self.handling_state != 'airborne'
             self.handling_state = 'airborne' if carried else 'floor_ok'
@@ -294,11 +329,11 @@ class Bridge:
         if self.estop:
             d['blocked_reason'] = '急停已按下'
         elif person is not None and person < 1.3:
-            d['blocked_reason'] = f'前方 {person:.2f}m 检测到行人，主动避让'
+            d['blocked_reason'] = f'前方检测到行人，距离 {person:.2f} m'
         elif front is not None and front < .20:
-            d['blocked_reason'] = f'正前方仅剩 {front:.2f}m，防撞保护介入'
+            d['blocked_reason'] = f'防撞提示：前方雷达测距仅 {front:.2f} m'
         elif nearest is not None and nearest < .16:
-            d['blocked_reason'] = f'侧方/拐角距障碍仅 {nearest:.2f}m（紧贴边缘）'
+            d['blocked_reason'] = f'最近雷达回波仅 {nearest:.2f} m，留意侧后方和拐角'
         for key in ('min_scan_m', 'front_clear_m', 'rear_clear_m'):
             if d[key] is not None:
                 d[key] = round(d[key], 2)
@@ -384,7 +419,11 @@ class Bridge:
                 if proc.poll() is None:
                     for sig, timeout in ((signal.SIGINT, 5.), (signal.SIGTERM, 3.), (signal.SIGKILL, 2.)):
                         try:
-                            os.killpg(proc.pid, sig)
+                            if self.use_sim_time and sig == signal.SIGINT:
+                                # Let ros2 launch drain the Gazebo bridge before escalation.
+                                proc.send_signal(sig)
+                            else:
+                                os.killpg(proc.pid, sig)
                         except ProcessLookupError:
                             break
                         deadline = time.monotonic() + timeout
@@ -550,6 +589,21 @@ class Bridge:
                 msg.info.height, msg.info.resolution, origin.position.x, origin.position.y,
                 yaw) + png.tobytes()
 
+    @staticmethod
+    def clearance_frame(revision, signature, clearance, stop):
+        # Same distance field and free-cell thresholds as Planner.reachability.
+        width, height, res = signature[:3]
+        grid = np.frombuffer(signature[-1], np.int8).reshape(height, width)
+        distance = cv2.distanceTransform((grid < 50).astype(np.uint8), cv2.DIST_L2, 5)*res
+        free = (grid >= 0) & (grid < 50)
+        overlay = np.zeros((height, width, 4), np.uint8)
+        overlay[free & (distance < stop)] = (44, 183, 249, 105)
+        overlay[free & (distance < clearance)] = (73, 76, 221, 160)
+        ok, png = cv2.imencode('.png', overlay)
+        if not ok:
+            raise RuntimeError('净空图层编码失败')
+        return struct.pack('<BIff', 3, revision, clearance, stop) + png.tobytes()
+
     def camera_compressed(self, msg):
         if bytes(msg.data[:2]) != b'\xff\xd8' or bytes(msg.data[-2:]) != b'\xff\xd9':
             return
@@ -660,12 +714,20 @@ class RosBridge(Node):
         b = self.bridge
         with b.lock:
             previous, b.explore = b.explore, status
-        if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level', 'wait_cause')):
+        if all(previous.get(k) == status.get(k) for k in ('state', 'reason', 'recovery_level', 'wait_cause', 'target')):
             return
         state, reason = status.get('state'), status.get('reason')
         if not isinstance(state, str) or (reason is not None and not isinstance(reason, str)):
             return
         recovery = status.get('recovery_level', 0)
+        # A terminal reason persists through SAVING -> COMPLETED.
+        if (reason in ('clear', 'wait tf', 'action failed, replanning', 'planner rejected, waiting for clearance',
+                       'startup spin blocked', 'invalid goal') or
+                (reason in ('return blocked', 'no viewpoint') and previous.get('reason') != reason)):
+            b.failure(reason)
+        # A new target can be rejected before the next 10 Hz sample.
+        if status.get('target') and status['target'] != previous.get('target') and reason != 'clear':
+            b.record(b.telemetry.get('pose'), event='goal_sent')
         text = (EXPLORE_REASONS.get(reason) or status.get('decision')
                 or EXPLORE_STATES.get(state, '探索状态更新'))
         if status.get('wait_cause') and status.get('decision'):
@@ -695,13 +757,17 @@ class RosBridge(Node):
         text = msg.msg.lower()
         if node == 'collision_monitor':
             if 'stopzone' in text or 'stopping robot' in text:
-                self.bridge.add_log('warn', '安全', '触发近距防撞停障区（<19.5cm 有障碍），已刹停保护')
+                self.bridge.add_log('warn', '安全', '触发近距防撞停障区，已请求停车')
             elif 'slowdownzone' in text:
                 self.bridge.add_log('info', '安全', '进入近距减速区，自动限速通过')
             return
         for phrases, translation in NAV_WARNINGS:
             if any(phrase in text for phrase in phrases):
                 self.bridge.add_log('warn', '导航', translation)
+                if 'collision ahead' in text:
+                    self.bridge.record(self.bridge.telemetry.get('pose'), event='collision_prediction', detail=msg.msg[:360])
+                elif 'transform' in text or 'extrapolation' in text:
+                    self.bridge.record(self.bridge.telemetry.get('pose'), event='tf_error', detail=msg.msg[:360])
                 return
 
     def on_persons(self, msg):
@@ -741,7 +807,7 @@ class RosBridge(Node):
         self.bridge.telemetry['pose'] = pose
         self.bridge.telemetry['gaze'] = [*pose, 1.0193, 2.4] if pose else None
         self.bridge.telemetry['sim_time'] = now / 1e9
-        self.bridge.record(pose)
+        self.bridge.record(pose, ros_time=now / 1e9)
 
     @staticmethod
     def number(data, key):
@@ -771,6 +837,7 @@ class RosBridge(Node):
             goal.pose.pose.orientation.z = math.sin(yaw/2)
             goal.pose.pose.orientation.w = math.cos(yaw/2)
             b.telemetry['nav'] = {'status': 'NAVIGATING', 'goal': [x, y, yaw]}
+            b.record(b.telemetry.get('pose'), event='goal_sent')
             self.action.send_goal_async(goal, feedback_callback=self.on_feedback).add_done_callback(
                 self.on_goal_response)
             b.add_log('info', '导航', f'发送定点导航目标 ({x:.2f}, {y:.2f})')
@@ -843,6 +910,7 @@ class RosBridge(Node):
             if not handle.accepted:
                 self.bridge.telemetry['nav']['status'] = 'FAILED'
                 self.bridge.add_log('warn', '导航', 'Nav2 拒绝了定点导航目标')
+                self.bridge.failure('goal rejected')
                 return
             self.goal_handle = handle
             if self.cancel_requested:
@@ -851,6 +919,7 @@ class RosBridge(Node):
         except Exception:
             self.bridge.telemetry['nav']['status'] = 'FAILED'
             self.bridge.add_log('error', '导航', '未能获取 Nav2 目标响应')
+            self.bridge.failure('goal response error')
 
     def on_goal_result(self, future):
         status = future.result().status
@@ -862,6 +931,8 @@ class RosBridge(Node):
             self.bridge.telemetry['nav']['result_pose'] = pose
             self.bridge.telemetry['nav']['result_time'] = now / 1e9
             self.bridge.record(pose, event='goal_complete')
+        elif status != 5:
+            self.bridge.failure('goal failed')
         self.goal_handle = None
 
 
@@ -932,6 +1003,7 @@ def create_app(bridge, static_dir):
         await ws.accept()
         bridge.clients.add(ws)
         ws.map_rev = 0
+        show_mask, mask_key = False, None
         ws.camera_stamp = bridge.camera_stamp
         ws.camera_enabled = False
         due = 0.0
@@ -942,9 +1014,15 @@ def create_app(bridge, static_dir):
                     due = time.monotonic()+.1
                     with bridge.lock:
                         rev, frame = bridge.map_rev, bridge.map_frame
+                        signature = bridge.map_signature
+                        clearance, stop = bridge.explore.get('clearance_m'), bridge.explore.get('stop_m')
                     if frame and ws.map_rev != rev:
                         await ws.send_bytes(frame)
                         ws.map_rev = rev
+                    if (show_mask and frame and clearance and stop and
+                            mask_key != (rev, clearance, stop)):
+                        await ws.send_bytes(bridge.clearance_frame(rev, signature, clearance, stop))
+                        mask_key = (rev, clearance, stop)
                     await ws.send_text(bridge.telemetry_json())
                     with bridge.lock:
                         cam_stamp, cam_frame = bridge.camera_stamp, bridge.camera_frame
@@ -966,12 +1044,15 @@ def create_app(bridge, static_dir):
                                 bridge.camera_clients += 1 if enabled else -1
                                 ws.camera_enabled = enabled
                                 ws.camera_stamp = bridge.camera_stamp
+                        elif kind == 'clearance':
+                            show_mask = data.get('enabled') is True
+                            mask_key = None
                         elif kind == 'clear_logs':
                             with bridge.lock:
                                 bridge.logs.clear()
                                 bridge.last_event = None
                         elif kind == 'snapshot':
-                            path = bridge.snapshot()
+                            path = await asyncio.to_thread(bridge.snapshot)
                             await ws.send_json({'snapshot': path.name})
                         elif kind == 'sync_clock':
                             bridge.sync_clock(data.get('client_ms'))

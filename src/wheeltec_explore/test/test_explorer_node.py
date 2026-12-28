@@ -128,3 +128,189 @@ def test_arrival_defers_alignment_until_person_clears(node):
     node.now.return_value = 11.
     node.tick()
     node.send.assert_called_once_with(POSE, 'ALIGNING', target, 'face viewpoint')
+
+
+def test_stale_map_pose_is_not_a_physical_blockage(node):
+    from geometry_msgs.msg import TransformStamped
+    tf = TransformStamped()
+    tf.header.stamp.sec = 9
+    tf.header.stamp.nanosec = 500000000
+    tf.transform.rotation.w = 1.
+    node.tf = Mock()
+    node.tf.lookup_transform.return_value = tf
+    node.grid = np.zeros((1, 1), np.int8)
+    assert Explorer.pose(node) is None  # now=10 s, transform is 500 ms old
+    node.arrive(None, 10., False)
+    assert node.reason == 'wait tf' and node.recovery_level == 0
+    assert not node.planner.failures and not node.planner.deferred
+    tf.header.stamp.nanosec = 950000000
+    assert Explorer.pose(node) == POSE
+
+
+def test_interrupted_startup_finishes_the_same_quadrant(node):
+    node.action = node.goal_handle = None
+    node.quadrants, node.next_plan = 4, 0.
+    node.home = (0., 0., 2.5)
+    # Already turned 60 degrees before yielding; yaw has wrapped past pi.
+    node.pose.return_value = (0., 0., 2.5 + np.pi/3 - 2*np.pi)
+    node.spin = Mock()
+    node.goal_timeout = 30.
+    node.tick()
+    goal = node.spin.send_goal_async.call_args.args[0]
+    assert goal.target_yaw == pytest.approx(np.pi/6)
+
+
+def test_recovery_keeps_local_obstacles_and_turns_instead_of_blind_backup(node):
+    node.action = None
+    node.state, node.reason, node.recovery_level = 'RECOVERING', 'clear', 2
+    node.publish_routes = Mock()
+    node.clearers = [Mock(), Mock()]
+    node.scan_time = 10.
+    node.scan_angles, node.scan_ranges = np.array([2.8]), np.array([2.])
+    node.backup, node.send = Mock(), Mock()
+    node.grid, node.g = Mock(), Mock()
+    node.planner.escape_pose = Mock(return_value=(0., .8, np.pi/2))
+    node.recover()
+    node.clearers[0].call_async.assert_called_once()
+    node.clearers[1].call_async.assert_not_called()
+    node.send.assert_called_once_with(POSE, 'RECOVERING', (0., 0., np.pi/2), 'escape turn')
+
+
+def test_escalation_preserves_previous_six_second_deferral(node):
+    node.grid = np.zeros((1, 1), np.int8)
+    node.recovery_level = 2
+    node.sent, node.target = 204.1, (1.99, -3.38, 1.8)
+    node.arrive(POSE, 205.1, False)
+    node.sent, node.target = 205.6, (2.44, -3.18, 1.87)
+    node.arrive(POSE, 205.9, False)
+    assert node.recovery_level == 3
+    assert node.planner.deferred == [(1.99, -3.38, 211.1)]
+    assert node.planner.failures == [(2.44, -3.18, 295.9)]
+
+
+@pytest.mark.parametrize('level', [2, 3])
+def test_recovery_does_not_retry_a_lidar_only_spin_by_a_low_box(node, level):
+    # A long open laser arc can lie above a box. L2 has no visible stop;
+    # after L2 fails, L3 should exclude the goal rather than spin again.
+    node.action, node.scan_time = None, 10.
+    node.state, node.reason, node.recovery_level = 'RECOVERING', 'clear', level
+    node.publish_routes, node.clearers, node.send = Mock(), [Mock(), Mock()], Mock()
+    node.scan_angles, node.scan_ranges = np.array([2.8]), np.array([2.])
+    node.grid, node.g = Mock(), Mock()
+    node.planner.escape_pose = Mock(return_value=None)
+    node.recover()
+    node.send.assert_not_called()
+    assert node.state == 'EXPLORING' and node.target is None
+    if level == 3:
+        node.planner.escape_pose.assert_not_called()
+
+
+@pytest.mark.parametrize('state,visited,delay', [
+    ('EXPLORING', True, True), ('EXPLORING', False, False),
+    ('GAZING', True, False), ('ALIGNING', True, False), ('STARTUP_SWEEP', False, False),
+])
+def test_yield_defers_a_survey_stop_not_the_initial_departure_or_a_turn(node, state, visited, delay):
+    node.state, node.reason, node.stuck = state, 'COVERAGE', 8.
+    if visited:
+        node.planner.visits.append(POSE[:2])
+    node.yield_to_person('行人')
+    node.yield_to_person('行人')
+    assert node.canceling and node.reason == 'pedestrian' and node.target is None
+    assert node.planner.deferred == ([(1., 0., 18.)] if delay else [])
+    assert not node.planner.failures
+
+
+def test_localization_refreshes_routes_without_new_static_maps():
+    from wheeltec_explore.explorer_node import TrafficMap
+
+    node = TrafficMap.__new__(TrafficMap)
+    node.planner, node.routes = Planner(), Mock()
+    node.now = Mock(return_value=10.)
+    node.planner.track(POSE, [(1., y) for y in np.arange(-.5, .51, .1)], 10.)
+    node.refresh()
+    node.routes.publish.assert_not_called()
+    msg = OccupancyGrid()
+    msg.info.width, msg.info.height, msg.info.resolution = 48, 20, .05
+    msg.data = [-1, 100] + [0]*958
+    node.on_map(msg)
+    costs = node.routes.publish.call_args.args[0].data
+    assert list(costs[:2]) == [-1, 100] and 0 < costs[20] < 100
+    assert msg.data[20] == 0
+    node.now.return_value = 111.
+    node.refresh()
+    assert node.routes.publish.call_args.args[0].data == msg.data
+    node.refresh()
+    assert node.routes.publish.call_count == 2
+
+
+@pytest.mark.parametrize('ok,reason', [(True, 'replan'), (False, 'action failed, replanning')])
+def test_escape_step_reports_failure_for_flight_recorder(node, ok, reason):
+    node.state, node.reason = 'RECOVERING', 'escape step'
+    node.arrive(POSE, 10., ok)
+    assert node.state == 'EXPLORING' and node.reason == reason
+
+
+def test_person_before_l2_starts_delays_clear_instead_of_skipping_recovery(node):
+    # A person was reported 20 ms after the transition to L2, before recover() ran.
+    node.action, node.scan_time = None, 10.
+    node.state, node.reason, node.recovery_level = 'RECOVERING', 'clear', 2
+    node.publish_routes, node.clearers, node.send = Mock(), [Mock(), Mock()], Mock()
+    node.grid, node.g = Mock(), Mock()
+    node.planner.escape_pose = Mock(return_value=(.8, 0., 0.))
+    person = Mock(data='{"boxes":[{"depth_m":1.0}]}')
+    node.people(person)
+    node.recover()
+    node.send.assert_not_called()
+    node.clearers[0].call_async.assert_not_called()
+    assert (node.state, node.reason) == ('RECOVERING', 'clear')
+    node.now.return_value = node.scan_time = 11.
+    node.recover()
+    node.clearers[0].call_async.assert_called_once()
+    node.send.assert_called_once_with(POSE, 'RECOVERING', (.3, 0., 0.), 'escape step')
+    # A detection during actual motion must still cancel it.
+    node.action, node.reason = Future(), 'escape step'
+    node.people(person)
+    assert node.canceling and node.reason == 'pedestrian'
+
+
+@pytest.mark.parametrize('direction', [-1., 1.])
+def test_swept_route_cost_follows_current_motion_not_shuttle_history(node, direction):
+    # Same present position and lane in both cases. Only the last 0.5 s differs.
+    msg = OccupancyGrid()
+    msg.info.width, msg.info.height, msg.info.resolution = 101, 21, .05
+    msg.info.origin.position.x, msg.info.origin.position.y = -2.525, -.525
+    msg.info.origin.orientation.w = 1.
+    msg.data = [0] * (101 * 21)
+    for col, value in [(45, -1), (55, 100), (56, 65)]:
+        msg.data[10*101+col] = value
+    node.cover, node.routes = Mock(), Mock()
+    node.planner.pedestrians = {(i/10, 0.): 5. for i in range(-12, 13)}
+    node.planner.pedestrians[-direction*.4, 0.] = 9.5
+    node.planner.pedestrians[0., 0.] = 10.
+    original = list(msg.data)
+    node.on_map(msg)
+
+    def row():
+        return list(node.routes.publish.call_args.args[0].data)[1010:1111]
+
+    ahead, behind = (70, 30) if direction > 0 else (30, 70)
+    assert row()[behind] == 80 < row()[ahead] < 100
+    assert [row()[i] for i in (45, 55, 56)] == [-1, 100, 65]
+    assert list(msg.data) == original
+    node.now.return_value = 10.5
+    node.publish_routes()
+    assert row()[ahead] == row()[behind] == 80
+
+
+def test_scan_keeps_measurement_time_for_live_clearance(node):
+    from sensor_msgs.msg import LaserScan
+    scan = LaserScan()
+    scan.header.stamp.sec = 8
+    scan.header.stamp.nanosec = 500000000
+    scan.range_min, scan.range_max = .16, 12.
+    scan.angle_increment = .08
+    scan.ranges = [.6, .54, .52, .50, .52, .54, .6]
+    node.scan(scan)
+    assert node.scan_time == 8.5
+    assert node.planner.pedestrians
+    assert not node.planner._person_near_robot(POSE, node.now())

@@ -1,11 +1,12 @@
-"""Stage 1 exploration. Nav2 owns every motion, including in-place inspection."""
+"""Stage 1 exploration and shared pedestrian route costs. Nav2 owns every motion."""
 import json
 from math import atan2, cos, hypot, pi, remainder, sin
+import signal
 
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import Point, Twist
-from nav2_msgs.action import BackUp, NavigateToPose, Spin
+from nav2_msgs.action import NavigateToPose, Spin
 from nav2_msgs.srv import ClearEntireCostmap, SaveMap
 from nav_msgs.msg import OccupancyGrid
 import numpy as np
@@ -14,8 +15,10 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from robot_localization.srv import SetPose
 from sensor_msgs.msg import LaserScan, PointCloud2
 from slam_toolbox.srv import SerializePoseGraph
@@ -24,16 +27,102 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker
 
-from .esdf_planner import AstraCoverage, FOV, Geometry, Planner, STOP_CLEARANCE, pedestrian_centres
+from .esdf_planner import (AstraCoverage, FOV, Geometry, Planner, STOP_CLEARANCE,
+                           TRANSIT_CLEARANCE, pedestrian_centres)
 
 
 def yaw(q):
     return atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
 
 
-class Explorer(Node):
-    grid = None
+class RouteMap(Node):
+    "Common input to Nav2's global planner. Never modify the saved map."
+    planner = map_msg = None
     recovery_level = 0
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.tf = Buffer()
+        self.listener = TransformListener(self.tf, self)
+        self.routes = self.create_publisher(OccupancyGrid, '/explore/navigation_map',
+                                            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(OccupancyGrid, '/map', self.on_map,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
+
+    def now(self):
+        return self.get_clock().now().nanoseconds*1e-9
+
+    def pose(self):
+        try:
+            tf = self.tf.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+        except TransformException:
+            return None
+        # Latest-common-time lookup can succeed on stale data after a TF stall.
+        stamp = tf.header.stamp
+        if self.now() - (stamp.sec + stamp.nanosec * 1e-9) > .4:
+            return None
+        t = tf.transform
+        return t.translation.x, t.translation.y, yaw(t.rotation)
+
+    def on_map(self, msg):
+        m = msg.info
+        p = m.origin.position
+        self.grid = np.frombuffer(msg.data, np.int8).reshape(m.height, m.width)
+        self.g = Geometry(self.grid.shape, m.resolution, (p.x, p.y, yaw(m.origin.orientation)))
+        self.map_msg = msg
+        self.publish_routes()
+
+    def publish_routes(self):
+        # Keep /map immutable, including when restoring the overlay without a new SLAM update.
+        msg = self.map_msg
+        now = self.now()
+        traffic = self.planner.traffic(self.g, now) if self.planner else None
+        if traffic is not None:
+            msg = OccupancyGrid(header=msg.header, info=msg.info, data=msg.data[:])
+            routes = np.frombuffer(msg.data, np.int8).reshape(self.g.shape)
+            cost = np.clip((STOP_CLEARANCE-traffic)*350, 0, 80)
+            sweep = self.planner.projected_traffic(self.g, traffic, now)
+            if sweep is not None:
+                # The moving segment can outweigh an empty lane, never reach lethal (100).
+                cost = np.maximum(cost, np.clip((.78-sweep)*300, 0, 98))
+            lane = (cost > 0) & (routes >= 0) & (routes < 50)
+            if self.recovery_level and (pose := self.pose()):
+                # Relax only the synthetic traffic cost, never the underlying map.
+                x, y = self.g.cells(*pose[:2])
+                v, u = np.ogrid[:routes.shape[0], :routes.shape[1]]
+                d2 = ((u-x)**2+(v-y)**2)*self.g.res**2
+                lane &= d2 > .35**2
+            routes[lane] = np.maximum(routes[lane], cost[lane].astype(np.int8))
+        self.routes.publish(msg)
+
+    def track(self, msg, pose):
+        ranges = np.frombuffer(msg.ranges, np.float32)
+        angles = msg.angle_min+msg.angle_increment*np.arange(ranges.size)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9
+        self.planner.track(pose, pedestrian_centres(ranges, angles), stamp)
+        return ranges, angles, stamp
+
+
+class TrafficMap(RouteMap):
+    "Cold reload: map_server publishes once, while pedestrian routes change."
+
+    def __init__(self):
+        super().__init__('traffic_map')
+        self.planner = Planner()
+        self.create_timer(.5, self.refresh)
+
+    def scan(self, msg):
+        if (pose := self.pose()):
+            self.track(msg, pose)
+
+    def refresh(self):
+        if self.map_msg is not None and self.planner.pedestrians:
+            self.publish_routes()
+
+
+class Explorer(RouteMap):
+    grid = None
     resetting = False
 
     def __init__(self):
@@ -51,7 +140,7 @@ class Explorer(Node):
         self.prefix = param('map_save_prefix', '/tmp/wheeltec_map')
         self.saver = self.create_client(SaveMap, param('map_saver_service', '/map_saver_server/save_map'))
         self.graph = self.create_client(SerializePoseGraph, param('serialize_service', '/slam_toolbox/serialize_pose_graph'))
-        # Keep recovery in one place: the stock recovery BT can back up without our rear scan check.
+        # Use the replanning tree without blind reverse recovery.
         tree = param('navigation_bt', 'navigate_w_replanning_time.xml')
         self.nav_tree = get_package_share_directory('nav2_bt_navigator') + '/behavior_trees/' + tree
         self.clearers = [self.create_client(ClearEntireCostmap, f'/{name}_costmap/clear_entirely_{name}_costmap')
@@ -62,22 +151,14 @@ class Explorer(Node):
         self.set_pose = self.create_client(SetPose, '/set_pose')
         self.brake = self.create_publisher(Twist, '/cmd_vel_teleop', 10)
         self.cold_boot_unmapped = not self.get_parameter('use_sim_time').value
-        self.backup = ActionClient(self, BackUp, '/backup')
         self.nav = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.spin = ActionClient(self, Spin, '/spin')
-        self.tf = Buffer()
-        self.listener = TransformListener(self.tf, self)
         self.events = self.create_publisher(String, '/explore/events', 20)
         self.status = self.create_publisher(String, '/explore/status', 10)
         self.cone = self.create_publisher(Marker, '/explore/gaze_cone', 5)
         self.latency = self.create_publisher(Float64, '/explore/plan_ms', 10)
-        self.routes = self.create_publisher(OccupancyGrid, '/explore/navigation_map',
-                                            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(OccupancyGrid, '/map', self.on_map,
-                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(LaserScan, '/fusion/floor_ranges', self.floor, qos_profile_sensor_data)
         self.create_subscription(PointCloud2, '/fusion/static_points', self.cloud, qos_profile_sensor_data)
-        self.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
         self.create_subscription(String, '/perception/person_boxes', self.people, 5)
         self.create_subscription(Bool, '/e_stop', self.estop,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -102,16 +183,6 @@ class Explorer(Node):
         self.create_timer(.5, self.recover)
         self.create_timer(.1, self.tick)
 
-    def now(self):
-        return self.get_clock().now().nanoseconds*1e-9
-
-    def pose(self):
-        try:
-            t = self.tf.lookup_transform('map', 'base_footprint', rclpy.time.Time()).transform
-        except TransformException:
-            return None
-        return t.translation.x, t.translation.y, yaw(t.rotation)
-
     def on_map(self, msg):
         if len(msg.data) <= 1:  # Forward SLAM's reset sentinel, never plan a sweep on it.
             self.routes.publish(msg)
@@ -119,31 +190,8 @@ class Explorer(Node):
         if self.resetting:
             return
         self.cold_boot_unmapped = False
-        m = msg.info
-        p = m.origin.position
-        self.grid = np.frombuffer(msg.data, np.int8).reshape(m.height, m.width)
-        self.g = Geometry(self.grid.shape, m.resolution, (p.x, p.y, yaw(m.origin.orientation)))
+        super().on_map(msg)
         self.cover.align(self.g)
-        self.map_msg = msg
-        self.publish_routes()
-
-    def publish_routes(self):
-        # Keep /map immutable, including when restoring the overlay without a new SLAM update.
-        msg = self.map_msg
-        traffic = self.planner.traffic(self.g, self.now()) if self.home else None
-        if traffic is not None:
-            msg = OccupancyGrid(header=msg.header, info=msg.info, data=msg.data[:])
-            routes = np.frombuffer(msg.data, np.int8).reshape(self.g.shape)
-            lane = (traffic < STOP_CLEARANCE) & (routes >= 0) & (routes < 50)
-            if self.recovery_level and (pose := self.pose()):
-                # Relax only the synthetic traffic cost, never the underlying map.
-                x, y = self.g.cells(*pose[:2])
-                v, u = np.ogrid[:routes.shape[0], :routes.shape[1]]
-                d2 = ((u-x)**2+(v-y)**2)*self.g.res**2
-                lane &= d2 > .35**2
-            cost = np.minimum(80, (STOP_CLEARANCE-traffic[lane])*350).astype(np.int8)
-            routes[lane] = np.maximum(routes[lane], cost)
-        self.routes.publish(msg)
 
     def floor(self, msg):
         if self.grid is not None and (pose := self.pose()):
@@ -156,25 +204,28 @@ class Explorer(Node):
 
     def scan(self, msg):
         if self.home and (pose := self.pose()):
-            ranges = np.frombuffer(msg.ranges, np.float32)
-            angles = msg.angle_min+msg.angle_increment*np.arange(ranges.size)
-            now = self.now()
-            self.scan_angles = np.arctan2(np.sin(angles), np.cos(angles))
-            self.scan_ranges = np.where((ranges >= msg.range_min) & (ranges <= msg.range_max)
-                                        & (ranges > 0), ranges, np.nan)
-            self.scan_time = now if np.isfinite(self.scan_ranges).any() else -np.inf
-            self.planner.scan_edges(pose, self.scan_ranges, angles)
-            self.planner.track(pose, pedestrian_centres(ranges, angles), now)
+            ranges, angles, now = self.track(msg, pose)
+            valid = np.where((ranges >= msg.range_min) & (ranges <= msg.range_max)
+                             & (ranges > 0), ranges, np.nan)
+            self.scan_time = now if np.isfinite(valid).any() else -np.inf
+            self.planner.scan_edges(pose, valid, angles)
 
     def people(self, msg):
         depth = min((b['depth_m'] for b in json.loads(msg.data)['boxes']), default=np.inf)
         if depth < 1.3:
             self.near_until = self.now()+.7
-            if self.home and self.state in ('STARTUP_SWEEP', 'EXPLORING', 'GAZING', 'ALIGNING', 'RECOVERING', 'RETURNING'):
+            # An idle recovery is already paused by near_until in recover().
+            # Only interrupt it if an action has actually started.
+            if self.home and (self.state in ('STARTUP_SWEEP', 'EXPLORING', 'GAZING', 'ALIGNING', 'RETURNING')
+                              or (self.state == 'RECOVERING' and self.action)):
                 self.yield_to_person(f'检测到前方 {depth:.1f} m 处有行人，暂停避让')
 
     def yield_to_person(self, msg):
         if self.reason != 'pedestrian':
+            # Avoid reissuing the same interrupted stop on every pass of a pedestrian.
+            # Preserve the first departure, which has a restricted set of observed exits.
+            if self.state == 'EXPLORING' and self.target and self.planner.visits:
+                self.planner.deferred.append((*self.target[:2], self.now()+self.stuck))
             self.cancel()
             self.transition('EXPLORING', 'pedestrian', decision=msg, level='warn')
 
@@ -184,7 +235,10 @@ class Explorer(Node):
             self.last_event = self.event
         data = dict(state=self.state, reason=self.reason, target=self.target,
                     recovery_level=self.recovery_level, decision=self.last_decision_zh,
-                    gaze_count=self.gazes, saved_prefix=self.saved)
+                    gaze_count=self.gazes, saved_prefix=self.saved,
+                    clearance_m=self.plan.clearance_m if self.plan else self.options['safe_clearance_m'],
+                    stop_m=self.plan.stop_m if self.plan else .32,
+                    candidate_count=self.plan.candidate_count if self.plan else None)
         if self.reason == 'waiting for clearance':
             data['wait_cause'] = self.plan.wait_cause
         for key in ('coverage_ratio', 'astra_coverage_ratio', 'frontier_count', 'uncovered_count', 'plan_ms'):
@@ -219,8 +273,9 @@ class Explorer(Node):
                 'invalid goal': '目标坐标异常，已停止探索', 'face viewpoint': '转向目标观察方向',
                 'observing': '已到达，等待传感器更新', 'action failed, replanning': '导航受阻，重新选点',
                 'waiting for clearance': '等待通道恢复畅通',
-                'planner rejected, waiting for clearance': '规划被拒，暂缓该目标并重新选点',
+                'planner rejected, waiting for clearance': '导航快速中止，暂缓该目标并重新选点',
                 'time budget': '探索时间已到', 'inspection complete': '可达区域巡检完成',
+                'no viewpoint': '仍有待探边界，但没有满足净空、距离和视线条件的可用观察点',
                 'returned': '已返回起点', 'return blocked': '返回起点受阻',
             }.get(reason, '探索结束')
             if state == 'SAVING':
@@ -239,7 +294,7 @@ class Explorer(Node):
         self.autostart = False
         self.cancel()
         self.brake.publish(Twist())
-        self.saving = self.home = self.plan = None
+        self.saving = self.home = self.plan = self.planner = None
         self.recovery_level = self.gazes = 0
         self.saved = ''
         self.transition('IDLE', decision='正在清空地图与里程计', tag='建图')
@@ -361,12 +416,9 @@ class Explorer(Node):
         if not np.isfinite(target).all():
             self.transition('STOPPED', 'invalid goal')
             return
-        self.translating = state in ('EXPLORING', 'RETURNING') or reason in ('backup', 'escape step')
+        self.translating = state in ('EXPLORING', 'RETURNING') or reason == 'escape step'
         turn = remainder(target[2]-pose[2], 2*pi)
-        if reason == 'backup':
-            client = self.backup
-            goal = BackUp.Goal(target=Point(x=-.22), speed=.15, time_allowance=Duration(seconds=6).to_msg())
-        elif self.translating:
+        if self.translating:
             client, goal = self.nav, NavigateToPose.Goal()
             goal.behavior_tree = self.nav_tree
             goal.pose.header.frame_id = 'map'
@@ -383,9 +435,8 @@ class Explorer(Node):
         self.action = client.send_goal_async(goal)
         angle = turn*180/pi
         if state == 'RECOVERING':
-            msg = {'backup': '后方通畅，低速后退 0.22 m', 'escape step': '向开阔处短距离移出死角',
-                   'escape turn': f'后方无法倒车，转向开阔处 {angle:.0f}°',
-                   'open spin': f'向最大净空方向旋转 {angle:.0f}°，重新选点'}[reason]
+            msg = {'escape step': '向开阔处短距离移出死角',
+                   'escape turn': f'转向开阔处 {angle:.0f}°'}[reason]
             self.transition(state, reason, target, decision=f'L{self.recovery_level} 脱困：{msg}',
                             tag='脱困', level='recovery')
             return
@@ -398,7 +449,8 @@ class Explorer(Node):
         elif state == 'ALIGNING':
             msg = f'已到观察点，转向 {angle:.0f}° 补扫'
         else:
-            name = {'FRONTIER': '前沿', 'COVERAGE': '补扫', 'TRANSIT': '中转', 'RECHECK': '复查'}[reason]
+            name = {'FRONTIER': '前沿', 'COVERAGE': '补扫', 'TRANSIT': f'中转（净空 ≥{TRANSIT_CLEARANCE*100:.0f} cm）',
+                    'RECHECK': '复查'}[reason]
             msg = (f'选定{name}目标 ({target[0]:.2f}, {target[1]:.2f})，'
                    f'待探边界 {self.plan.frontier_count} 处，规划耗时 {self.plan.plan_ms:.0f}ms')
         self.transition(state, reason, target, decision=msg, tag='凝视' if state == 'GAZING' else '探索')
@@ -412,25 +464,12 @@ class Explorer(Node):
     def escalate(self, cause, now):
         self.recovery_level = min(3, self.recovery_level+1)
         self.reject_count = 0
-        self.planner.deferred.clear()
         if self.recovery_level == 3:
             self.planner.fail(self.target, now)
-        action = ('清理全局和局部代价地图，放宽选点阈值', '检查后方净空，准备退离或转向',
-                  '屏蔽受阻目标 90 秒，寻找开阔方向')[self.recovery_level-1]
+        action = ('清理全局代价地图，保留局部障碍', '转向开阔处，重新观察后短移',
+                  '屏蔽受阻目标并重新选点')[self.recovery_level-1]
         self.transition('RECOVERING', 'clear', self.target, level='recovery', tag='脱困',
                         decision=f'{cause}，触发 L{self.recovery_level} 脱困：{action}')
-
-    def open_heading(self):
-        # Circular moving mean; masked/invalid rays cannot win the sector search.
-        r = np.nan_to_num(np.minimum(self.scan_ranges, 3.), nan=0.)
-        width = max(1, len(r)//24)
-        score = np.convolve(np.pad(r, width, mode='wrap'), np.ones(2*width+1), mode='valid')
-        eligible = (r > .28) & (abs(self.scan_angles) > .35)
-        if eligible.any():
-            score[~eligible] = -1.
-            # Prefer a substantial turn when several sectors are equally open.
-            best = np.flatnonzero(score == score.max())
-            return self.scan_angles[best[np.argmax(abs(self.scan_angles[best]))]]
 
     def recover(self):
         # Service discovery only on entry to a recovery, outside the 10 Hz control loop.
@@ -441,38 +480,29 @@ class Explorer(Node):
             return
         if self.reason == 'clear':
             self.publish_routes()
-            for client in self.clearers:
-                if client.service_is_ready():
-                    client.call_async(ClearEntireCostmap.Request())
+            # Keep STVL observations of low objects now inside the camera blind zone.
+            global_clear = self.clearers[0]
+            if global_clear.service_is_ready():
+                global_clear.call_async(ClearEntireCostmap.Request())
             self.dwell = now+.5
-            if self.recovery_level == 1:
-                self.transition('EXPLORING', 'relaxed', decision='L1 脱困：等待代价地图更新后放宽选点阈值',
-                                tag='脱困', level='recovery')
+            if self.recovery_level != 2:
+                decision = ('L1 脱困：等待代价地图更新后放宽选点阈值' if self.recovery_level == 1
+                            else 'L3 脱困：已屏蔽受阻目标，重新选点')
+                self.transition('EXPLORING', 'relaxed', decision=decision, tag='脱困', level='recovery')
                 return
         if now-self.scan_time > .5:
             self.transition('RECOVERING', 'wait scan', self.target, decision='等待有效雷达数据，暂停脱困',
                             tag='脱困', level='warn')
             return
-        if self.recovery_level == 2:
-            rear = self.scan_ranges[(abs(self.scan_angles) > 2.35) & np.isfinite(self.scan_ranges)]
-            if rear.size and rear.min() > .28 and self.backup.server_is_ready():
-                x, y, a = pose
-                self.send(pose, 'RECOVERING', (x-.22*cos(a), y-.22*sin(a), a), 'backup')
-                return
-            escape = self.planner.escape_pose(self.grid, self.g, pose)
-            if escape:
-                a = escape[2]
-                if abs(remainder(a-pose[2], 2*pi)) > .35:
-                    self.send(pose, 'RECOVERING', (*pose[:2], a), 'escape turn')
-                else:
-                    self.step_out(pose, escape)
-                return
-        turn = self.open_heading()
-        if turn is not None:
-            self.send(pose, 'RECOVERING', (*pose[:2], pose[2]+turn), 'open spin')
-        else:
-            self.transition('EXPLORING', 'relaxed', decision='未找到可安全旋转的方向，重新选点',
+        # A clear horizontal scan alone cannot justify a turn over low boxes.
+        escape = self.planner.escape_pose(self.grid, self.g, pose)
+        if escape is None:
+            self.transition('EXPLORING', 'relaxed', decision='未找到可见的脱困落点，重新选点',
                             tag='脱困', level='warn')
+        elif abs(remainder(escape[2]-pose[2], 2*pi)) > .35:
+            self.send(pose, 'RECOVERING', (*pose[:2], escape[2]), 'escape turn')
+        else:
+            self.step_out(pose, escape)
 
     def step_out(self, pose, escape):
         x, y, a = escape
@@ -538,7 +568,8 @@ class Explorer(Node):
                     self.step_out(pose, escape)
                     return
             self.dwell = now+.45
-            self.transition('EXPLORING', 'replan', tag='脱困', level='recovery' if ok else 'warn',
+            self.transition('EXPLORING', 'replan' if ok else 'action failed, replanning',
+                            tag='脱困', level='recovery' if ok else 'warn',
                             decision='脱困动作完成，重新选点' if ok else '脱困动作受阻，重新规划')
             return
         if self.state == 'RETURNING':
@@ -555,12 +586,17 @@ class Explorer(Node):
             self.quadrants -= 1
             self.dwell = now+.45
             return
-        if self.translating and not ok and pose and now-self.sent < 1.5 and moved < .05:
+        if self.translating and not ok and pose is None:
+            self.reject_count = 0
+            self.transition('EXPLORING', 'wait tf', level='warn', tag='定位',
+                            decision='位姿缺失或滞后超过 0.4 秒，等待 TF 恢复后重新选点')
+            return
+        if self.translating and not ok and now-self.sent < 1.5 and moved < .05:
             if not self.reject_count or hypot(pose[0]-self.reject_origin[0], pose[1]-self.reject_origin[1]) >= .10:
                 self.reject_origin, self.reject_count = pose, 0
             self.reject_count += 1
             if self.reject_count >= 2 and self.grid is not None:
-                self.escalate(f'连续 {self.reject_count} 次规划被拒，起点可能落入膨胀区', now)
+                self.escalate(f'连续 {self.reject_count} 次导航快速中止，请查看定位和规划日志', now)
                 return
             self.planner.deferred.append((*self.target[:2], now+6.))
             self.dwell = now+(2. if self.reject_count >= 3 else .5)
@@ -625,7 +661,9 @@ class Explorer(Node):
         if self.quadrants:
             if self.planner._person_near_robot(pose, now):
                 return
-            self.send(pose, 'STARTUP_SWEEP', (*pose[:2], pose[2]+pi/2), 'inspect quadrant')
+            # Resume the interrupted quadrant after yielding, not a fresh 90°.
+            yaw = self.home[2] + (5-self.quadrants)*pi/2
+            self.send(pose, 'STARTUP_SWEEP', (*pose[:2], yaw), 'inspect quadrant')
             return
         expired = now-self.started >= self.timeout
         if not expired:
@@ -646,6 +684,8 @@ class Explorer(Node):
                 self.send(pose, state, self.plan.target, self.plan.kind)
                 return
         reason = 'time budget' if expired else 'inspection complete'
+        if not expired and self.plan.frontier_count:
+            reason = 'no viewpoint'
         u, v = np.rint(self.g.cells(*self.home[:2])).astype(int)
         if self.go_home and self.g.inside(u, v) and 0 <= self.grid[v, u] < 50:
             if not self.planner._person_near_robot(pose, now):
@@ -655,11 +695,31 @@ class Explorer(Node):
 
 
 def main():
-    rclpy.init()
-    node = Explorer()
+    run(Explorer)
+
+
+def traffic_main():
+    run(TrafficMap)
+
+
+def run(node_type):
+    # Finish the current conversion and any resulting publication before shutdown.
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = node_type()
+    executor = rclpy.get_global_executor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
+        while not stopping and rclpy.ok():
+            executor.spin_once(timeout_sec=.1)
+    except ExternalShutdownException:
         pass
     finally:
         node.destroy_node()

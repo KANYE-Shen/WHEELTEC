@@ -22,4 +22,6 @@
     max_laser_range: 12.0
     min_pass_through: 2
     occupancy_threshold: 0.1
+    # Lab: search ±1 m around each closure candidate in repetitive aisles.
+    loop_search_space_dimension: 2.0
     enable_interactive_mode: true

@@ -6,18 +6,22 @@
 
 ```text
 仿真适配器 / RDK 驱动
-  /odom + /imu/data_raw ───→ EKF ───→ /odom_combined
+  /odom + /imu/data_raw + 可选 /vision/vo 的速度 → EKF → /odom_combined
+  可选   配准 RGB-D → rgbd_odometry → /vision/vo
+         配准 RGB-D + /scan_static + EKF 位姿 → RTAB-Map → /vision/map + /vision/info
   /scan + /perception/person_boxes ─→ DynamicMask ─→ /scan_static
   深度原图 ─┬─→ AstraObstacleFilter ────────────────→ /fusion/obstacle_points（含动态）
             └─→ DynamicMask → 深度静态图 → Filter ──→ /fusion/static_points
 
 阶段一   /scan_static → motion_gated_slam → /map_slam + 位姿图节点
          /map_slam + 静态深度关键帧 → PoseGraphMapFuser → /map → 保存融合栅格
-         /map → Explorer → /explore/navigation_map → Nav2 全局代价地图
+         /map + /scan → explorer_node → /explore/navigation_map → Nav2 全局代价地图
 阶段二   .yaml + .pgm → map_server → /map；.posegraph + .data → SLAM Toolbox 定位
+         /map + /scan → traffic_map → /explore/navigation_map → Nav2 全局代价地图
          网页 → /navigate_to_pose → Nav2 → /cmd_vel_nav
 
-两阶段   /cmd_vel_nav + /cmd_vel_teleop + /e_stop → mux → /cmd_vel_mux
+两阶段   /map + /scan + /fusion/obstacle_points → Nav2 局部代价地图
+         /cmd_vel_nav + /cmd_vel_teleop + /e_stop → mux → /cmd_vel_mux
          /cmd_vel_mux + 原始雷达 + 实时点云 → collision_monitor → /cmd_vel → 底盘
 ```
 
@@ -31,27 +35,34 @@
 | 雷达 | `/scan`、`/scan_static`：`sensor_msgs/LaserScan`，10 Hz、540 束、150°–180° 盲区。静态流抑制离群点和新鲜检测框内的动态回波；碰撞监测仍吃原始流。 |
 | 深度 | `/camera/depth/image_raw`、`/camera/depth/image_static`：`sensor_msgs/Image`，320×240、`16UC1` 毫米；`/camera/depth/camera_info` 提供内参。仿真 15 Hz，RDK 请求 30 Hz；深度 <0.60 m 不可靠，禁止用深度射线清除 0.65 m 内障碍。 |
 | 彩色 | `/camera/color/image_raw`：640×480；仿真由 320×240 缩放。板端请求 MJPEG 30 Hz，预览使用 `/camera/color/image_raw/compressed`（`sensor_msgs/CompressedImage`）。常驻订阅，按需向浏览器转发。实际帧率要单独测。 |
+| [可选视觉](docs/slip.md#vision) | 以 `/camera/color/camera_info` 与已配准 RGB-D 估计 `/vision/vo`（`nav_msgs/Odometry`）。原 EKF 只接收视觉 vx、vy，速度创新门限 3.0。视觉跟踪丢失时不发空里程计。RTAB-Map 通过 `/vision/info` 报告回环，独立栅格 `/vision/map` 的坐标系是 `vision_map`。两视觉节点不发 TF。 |
 | 行人框 | `/perception/person_boxes` 是 `std_msgs/String` 中的 JSON：`stamp`、`frame_id=camera_depth_optical_frame`、`boxes[{u1,v1,u2,v2,score,depth_m}]`。仿真由模型位置投影；RDK 原生路径走 JPEG 归一化 → `/image_jpeg` → NV12 → 检测 → [桥接](robot/scripts/bpu_person_bridge.py)。看到彩色帧不代表检测器工作。 |
 | 融合 | `/fusion/obstacle_points`、`/fusion/static_points`：`sensor_msgs/PointCloud2`；静态图要抑制行人，局部避障要留住行人。`/fusion/floor_ranges` 用于补扫覆盖；`/fusion/floor_drop_ratio` 是地面落差提示，不是防坠制动。 |
-| 地图 | `/map_slam`、`/map`、`/explore/navigation_map` 均为 `nav_msgs/OccupancyGrid`。融合器按采集时间查里程计，深度关键帧尽量锚定图节点，回环后重投影。探索代价只加在可用格；恢复不改原图，不把未知或已占据格当作空地。 |
+| 地图 | `/map_slam`、`/map`、`/explore/navigation_map` 均为 `nav_msgs/OccupancyGrid`。融合器按采集时间查里程计，深度关键帧尽量锚定图节点，回环后重投影。实验室建图用 2 m 回环搜索窗（各轴 ±1 m），仿真单独按 EKF 航向误差标定扫描匹配角度惩罚，见[误回环复现](docs/mapping_trials.md)。行人通道代价只加在可用格；恢复不改原图，不把未知或已占据格当作空地。 |
 | 探索和控制 | `/explore/{start,stop,save_map,reset_map}` 用 `std_srvs/Trigger`，`/explore/status`、`/explore/events` 用 JSON；`/plan` 为 `nav_msgs/Path`，`/initialpose` 为 `PoseWithCovarianceStamped`。速度为 `geometry_msgs/Twist`，`/e_stop` 为 `std_msgs/Bool`。 |
 
 [传感器和硬件外参快照](docs/robot_inventory.md) · [静止门限的由来](src/wheeltec_slam/README.md) · [融合源码](src/wheeltec_fusion/src/) · [选点与状态机](src/wheeltec_explore/wheeltec_explore/)
+
+## 一张底图，两种时效
+
+- **实时障碍**：两阶段局部静态层都读 `/map`，叠加实时雷达和未掩膜的深度点。全局也启用雷达观测。Humble 1.1.20 的 ObstacleLayer 在坐标变换后按**观测源**过滤高度；两层都要显式配置 `obstacle_layer.scan.max_obstacle_height`，否则默认 0 m 会滤掉离地 16.1 cm 的回波。水平雷达看不见下方的低箱。独立的碰撞监视器仍直接读原始输入。
+- **通道历史**：建图由 `explorer_node`、定位由 `traffic_map` 从雷达弧段累计轨迹。相邻候选延展约 30 cm 才形成通道，保留 100 s，只在 `/explore/navigation_map` 的可用格加 0–80 的历史代价。新鲜的移动段沿已确认的通道最多预测 1.6 s，遇断带就停，代价最高 98（致命阈值 100）。预测不反写历史。定位节点无运动接口；有历史时以 2 Hz 刷新，全过期后恢复原图。保存、显示、净空和局部静态层都不用这张代价图。
+- **让行与改派**：建图时近人判断用最近 0.9 s 的雷达候选，相机前方近人单独触发暂停。等待过街时可以先补扫同侧可见区域。中转点按到路边、再到观察点的两段距离选择，停车留 36 cm 转身空间。首段出发后，被行人打断的移动目标暂缓一个无进展时间窗（8 s），不记作永久失败。中断环视后只补转余角。
 
 ## 每次状态转换要证明什么
 
 - **启动与重绘**：仿真用 ROS 仿真时间。RDK 用系统时间，建图 SLAM 默认 `start_paused: true`，待命 TF 可用不等于地图已建立。重绘按顺序请求地面、融合、可用的 EKF、SLAM 和可用的代价地图服务；超时或失败不得继续启动运动。服务可能已部分生效，界面保留旧图仅用于诊断。新图要等新扫描。
 - **选择与等待**：向量化距离场、连通性和可见性选点。目标覆盖率 0.95 是选择补扫任务的参数，不是终态保证。`WAIT` 的 `wait_cause` 区分近处候选行人、绕行路线、穿越通道和临时屏蔽目标；`RECHECK` 只在有疑似残留且有安全观察点时重看。L1–L3 恢复与等待是不同状态。默认不返航。
-- **阶段一脱困的限制**：[L2 后退](src/wheeltec_explore/wheeltec_explore/explorer_node.py)在后向扇区有有限读数、最小值 >0.28 m 等条件下可请求后退 0.22 m。雷达扫描面高约 0.161 m，可能跨过低箱；深度相机朝前。清除代价地图的异步请求也不保证已经获得新观测。不能把“后方通畅”提示当成整段车身净空证明，见[仿真反例](docs/HISTORY.md#trials)。
+- **阶段一脱困**：雷达高约 16 cm，后方读数不能证明没有 6–10 cm 的低箱。[探索器](src/wheeltec_explore/wheeltec_explore/explorer_node.py)遇阻时只请求清全局代价，不清局部体素；局部滚动地图叠加融合静态层。L2 不再直接请求后退 22 cm，复用开阔方向转向与短移，转完重新查图、雷达与行人。行人出现时取消在途动作；尚未发出的脱困先等待，不跳级。RPP 的路径跟踪仍可倒行。L2 找不到可见落点时不靠水平雷达盲转。L3 对中转点和最终观察点使用同一失败记录，重新选点，不再重复原地旋转，也不把失败点写成墙。[历史反例](docs/HISTORY.md#trials)
 - **保存与重载**：`COMPLETED` 要结合 `reason` 和 `saved_prefix` 解释。时间用尽、巡检结束、手动存图、返航成功/受阻均可能结束一轮。内置启动器要求同名四文件非空才允许载入；另核对是否同一轮及是否能冷启动。自定义仅用地图服务器的客户端仍可读 YAML/PGM 对。
-- **定位**：切换时 Web 桥停止自己启动的进程组，再启动另一套 launch；不是 AMCL 自动全局重定位。默认按已知起点初始化。Stage 2 行为树 2 Hz 重规划、等待让行；不盲退、不盲转。急停锁优先级 255，遥控 100，导航 50。硬件驱动超时补丁依赖实际安装版本。
+- **定位**：切换时 Web 桥停止自己启动的进程组，再启动另一套 launch；不是 AMCL 自动全局重定位。默认按已知起点初始化。Stage 2 用 RotationShim 对齐目标朝向，行为树 2 Hz 重规划、等待让行；不盲退、不盲转。急停锁优先级 255，遥控 100，导航 50。硬件驱动超时补丁依赖实际安装版本。
 - **失去依赖**：缺 `twist_mux` 用离线备用仲裁；缺 STVL 时 RDK 转为 `ObstacleLayer`。它不提供同样的体素衰减，不能据此宣称动态清障等效。BPU 缺包或关闭不应阻断压缩预览。仅有 Web 服务不能证明栈、传感器或导航就绪。
 
 ## 8080 数据契约
 
 `/api/health` 报告桥进程状态；`/api/preflight` 看 TF、雷达、彩色帧、导航动作接口等。TF 超过 ROS 当前时间 ±1 s 不展示为有效；导航接口可见不代表每个生命周期节点均已激活。`/api/maps` 列出地图，`/api/mode`、`/api/reset_map`、`/api/self_heal` 会改变运行状态。
 
-`/ws` 复用约 10 Hz JSON 遥测、命令和二进制帧。地图为小端 `<BIIIffff`（标识 1、修订号、宽、高、分辨率、原点 x/y/yaw，共 29 字节）后接**整张** PNG，仅在修订号改变时重发；不是按像素增量。`map_ready=false` 使旧图与迟到的旧 PNG 失效。标识 2 后接 JPEG。`/cmd_vel` 表示指令，不能替代实际轮速或独立停稳证据。
+`/ws` 复用约 10 Hz JSON 遥测、命令和二进制帧。地图为小端 `<BIIIffff`（标识 1、修订号、宽、高、分辨率、原点 x/y/yaw，共 29 字节）后接**整张** PNG，仅在修订号改变时重发；不是按像素增量。`map_ready=false` 使旧图与迟到的旧 PNG 失效。标识 2 后接 JPEG。建图时客户端用 `{"type":"clearance","enabled":true}` 订阅净空层。小端 `<BIff`（标识 3、地图修订号、通行与停靠距离，单位 m）后接透明 PNG。只在底图与两项距离都匹配时绘制；关闭、重置与断线不改变规划参数。`/cmd_vel` 表示指令，不能替代实际轮速或独立停稳证据。
 
 <a id="gates"></a>
 ## 仿真门槛和发布边界

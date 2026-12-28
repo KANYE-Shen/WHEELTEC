@@ -198,6 +198,28 @@ header {
   font: 12.5px var(--mono);
 }
 .map-coordinate i { margin: 0 6px; }
+.mask-key {
+  flex: 0 0 auto;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 13px; pointer-events: none;
+  background: #19201c; border-bottom: 1px solid #374039;
+  padding: 7px 10px; font-size: 13px; color: #e1e7e3; font-variant-numeric: tabular-nums;
+}
+.mask-key span { display: inline-flex; gap: 6px; align-items: center; }
+.mask-key i { width: 10px; height: 10px; border-radius: 2px; background: #ec8e8b; }
+.mask-key span:nth-of-type(2) i { background: #ffdf9f; }
+@container (max-width: 540px) {
+  .mask-key + .map-stage { display: flex; flex-direction: column; }
+  .mask-key + .map-stage canvas { flex: 1; min-height: 0; }
+  .mask-key + .map-stage .map-coordinate {
+    position: static; align-self: flex-end; padding: 4px 10px;
+    border: none; background: transparent;
+  }
+}
+@container (max-width: 405px) {
+  .map-tools .toolset span, .mask-key strong, .mask-key span:nth-of-type(3) { display: none; }
+  .map-tools :is(.tool, .icon-button) { min-width: 30px; padding-inline: 5px; }
+  .map-tools { padding-inline: 5px; }
+}
 .live-route { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: 13px; font-weight: 600; margin-right: 6px; }
 
 .viewport > footer {

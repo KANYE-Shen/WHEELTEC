@@ -84,7 +84,7 @@ public:
           filterScan(m.ranges, m.angle_min, m.angle_increment, jump, shadow, fresh(m.header.stamp));
       scans->publish(std::move(out));
     });
-    depth = create_subscription<Image>("/camera/depth/image_raw", qos, [this](const Image &m) {
+    depth = create_subscription<Image>("/camera/depth/image_raw", qos.keep_last(1), [this](const Image &m) {
       if (!imageValid(m))
         return;
       auto out = std::make_unique<Image>(m);

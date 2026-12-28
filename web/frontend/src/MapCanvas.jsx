@@ -1,13 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Crosshair, LocateFixed, Move, Navigation, ScanEye, ZoomIn, ZoomOut } from 'lucide-react';
+import { Crosshair, Layers, LocateFixed, Move, Navigation, ScanEye, ZoomIn, ZoomOut } from 'lucide-react';
 
 const FOOTPRINT = [[-.150, -.118], [-.150, .119], [.146, .119], [.146, -.118]];
 
-export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
+export default function MapCanvas({ map, mask, send, telemetry, tool, onTool, onTarget }) {
   const canvasRef = useRef(null);
   const view = useRef({ width: 1, height: 1, zoom: 1, panX: 0, panY: 0, scale: 1 });
   const drag = useRef(null);
   const [preview, setPreview] = useState(null);
+  const [showMask, setShowMask] = useState(false);
+  const mapping = telemetry?.mode === 'mapping';
+  const stats = telemetry?.explore;
+  const active = mapping && showMask;
+  const overlay = active && map && mask?.revision === map.revision &&
+    mask.clearance === Math.fround(stats?.clearance_m) && mask.stop === Math.fround(stats?.stop_m)
+    ? mask.bitmap : null;
+  useEffect(() => {
+    if (!active) return;
+    send({ type: 'clearance', enabled: true });
+    return () => send({ type: 'clearance', enabled: false });
+  }, [active, send]);
   const [viewRevision, resized] = useState(0);
 
   useLayoutEffect(() => {
@@ -31,7 +43,7 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
     view.current.panX = 0;
     view.current.panY = 0;
     resized(value => value + 1);
-  }, [map?.revision]);
+  }, [!!map?.bitmap]);
 
   const localToScreen = (x, y) => {
     const v = view.current;
@@ -74,6 +86,7 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
     ctx.scale(v.scale * map.resolution, -v.scale * map.resolution);
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(map.bitmap, -map.width / 2, -map.height / 2, map.width, map.height);
+    if (overlay) ctx.drawImage(overlay, -map.width / 2, -map.height / 2, map.width, map.height);
     ctx.restore();
 
     const path = telemetry?.plan || [];
@@ -143,7 +156,7 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
       ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
       ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
     }
-  }, [map, telemetry, preview, tool, viewRevision]);
+  }, [map, overlay, telemetry, preview, tool, viewRevision]);
 
   const fit = () => {
     view.current.zoom = 1; view.current.panX = 0; view.current.panY = 0;
@@ -200,12 +213,23 @@ export default function MapCanvas({ map, telemetry, tool, onTool, onTarget }) {
         </button>)}
       </div>
       <div className="map-actions">
+        {mapping && <button className={'tool mask-toggle' + (active ? ' active' : '')}
+          aria-pressed={active} title="显示探索器的通行与观察点净空，不改变规划参数"
+          onClick={() => setShowMask(v => !v)}><Layers size={16}/>净空</button>}
         {telemetry?.nav?.status === 'NAVIGATING' && <span className="live-route"><ScanEye size={15} /> 实时路径规划中</span>}
         <button className="icon-button" aria-label="缩小地图" title="缩小地图" onClick={() => zoom(.8)}><ZoomOut size={18} /></button>
         <button className="icon-button" aria-label="放大地图" title="放大地图" onClick={() => zoom(1.25)}><ZoomIn size={18} /></button>
         <button className="icon-button" aria-label="适配窗口" title="适配窗口" onClick={fit}><Crosshair size={18} /></button>
       </div>
     </div>
+    {active && map?.bitmap && <div className="mask-key">
+      {overlay ? <>
+        <strong>探索净空</strong>
+        <span><i/>通行受限 &lt; {Math.round(mask.clearance * 100)} cm</span>
+        <span><i/>选点受限 &lt; {Math.round(mask.stop * 100)} cm</span>
+        {stats.candidate_count != null && <span>候选格 {stats.candidate_count}</span>}
+      </> : '等待净空图层…'}
+    </div>}
     <div className="map-stage">
       <canvas ref={canvasRef} onPointerDown={pointerDown} onPointerMove={pointerMove}
         onPointerUp={pointerUp} onPointerCancel={() => { drag.current = null; setPreview(null); }} onWheel={event => {

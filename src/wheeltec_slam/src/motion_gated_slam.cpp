@@ -50,6 +50,13 @@ public:
         resp->message = "reset";
       });
   }
+  void stopWorkers() {
+    // Humble helpers retain the node, so its destructor may never join the
+    // map thread. Finish TF callbacks and grid reads before Karto statics die.
+    tfL_.reset();
+    for (auto &worker : threads_) worker->join();
+    threads_.clear();
+  }
 protected:
   void laserCallback(sensor_msgs::msg::LaserScan::ConstSharedPtr scan) override {
     // TF-ready callbacks can run on the listener thread, outside the executor.
@@ -146,5 +153,6 @@ int main(int argc, char **argv) {
   node->loadPoseGraphByParams();
   rclcpp::spin(node->get_node_base_interface());
   rclcpp::shutdown();
+  node->stopWorkers();
   return 0;
 }

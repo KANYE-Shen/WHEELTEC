@@ -4,6 +4,7 @@ import json
 import math
 import os
 import shlex
+import signal
 import struct
 import subprocess
 import sys
@@ -491,9 +492,12 @@ def test_explore_and_filtered_rosout(tmp_path):
     RosBridge.on_explore(node, String(data=json.dumps(status)))
     assert len(b.logs) == 2
     status.update(reason='planner rejected, waiting for clearance', recovery_level=1)
-    RosBridge.on_explore(node, String(data=json.dumps(status)))
-    RosBridge.on_explore(node, String(data=json.dumps(dict(status, plan_ms=55))))
+    with patch.object(b, 'failure') as failure:
+        RosBridge.on_explore(node, String(data=json.dumps(status)))
+        RosBridge.on_explore(node, String(data=json.dumps(dict(status, plan_ms=55))))
+        failure.assert_called_once_with(status['reason'])
     assert len(b.logs) == 3 and '脱困' in b.logs[-1]['msg']
+    assert '膨胀' not in b.logs[-1]['msg']
     assert b.explore['plan_ms'] == 55
     RosBridge.on_rosout(node, Log(name='other', level=40, msg='Goal failed'))
     RosBridge.on_rosout(node, Log(name='planner_server', level=20, msg='Goal failed'))
@@ -501,7 +505,13 @@ def test_explore_and_filtered_rosout(tmp_path):
     RosBridge.on_rosout(node, Log(name='collision_monitor', level=20, msg='Creating StopZone'))
     assert len(b.logs) == 3
     RosBridge.on_rosout(node, Log(name='planner_server', level=40, msg='Starting point in lethal space'))
-    assert '起点贴近' in b.logs[-1]['msg']
+    assert '起点' in b.logs[-1]['msg'] and '不可通行' in b.logs[-1]['msg']
+    for name, message, action in [
+            ('controller_server', 'RegulatedPurePursuitController detected collision ahead!', '路径跟踪'),
+            ('behavior_server', 'Collision Ahead - Exiting Spin', '原地转向')]:
+        RosBridge.on_rosout(node, Log(name=name, level=40, msg=message))
+        assert action in b.logs[-1]['msg'] and '预测' in b.logs[-1]['msg']
+    assert [r['event'] for _, r in b.recorder.samples] == ['collision_prediction'] * 2
     RosBridge.on_rosout(node, Log(name='collision_monitor', level=30, msg='SlowdownZone'))
     assert b.logs[-1]['level'] == 'info' and b.logs[-1]['tag'] == '安全'
 
@@ -522,11 +532,13 @@ def test_live_diagnostics_and_expiry(tmp_path):
         diag = json.loads(b.telemetry_json())['diagnostics']
         assert (diag['min_scan_m'], diag['front_clear_m'], diag['rear_clear_m']) == (.12, .19, .68)
         assert (diag['cmd_vx'], diag['cmd_wz'], diag['battery_v']) == (.24, -.43, 12.5)
-        assert '防撞' in diag['blocked_reason']
+        assert '0.19' in diag['blocked_reason'] and '防撞' in diag['blocked_reason']
+        assert '介入' not in diag['blocked_reason']
         RosBridge.on_persons(node, String(data='{"boxes":[{"depth_m":1.8},{"depth_m":0.99}]}'))
         diag = json.loads(b.telemetry_json())['diagnostics']
         assert diag['persons'] == 2 and diag['nearest_person_m'] == .99
-        assert '行人' in diag['blocked_reason']
+        assert '行人' in diag['blocked_reason'] and '0.99' in diag['blocked_reason']
+        assert '避让' not in diag['blocked_reason']  # Only a distance, not a controller state.
         b.estop = True
         assert json.loads(b.telemetry_json())['diagnostics']['blocked_reason'] == '急停已按下'
         b.estop = False
@@ -534,7 +546,7 @@ def test_live_diagnostics_and_expiry(tmp_path):
         b.scan(scan)
         diag = json.loads(b.telemetry_json())['diagnostics']
         assert diag['persons'] == 0 and diag['nearest_person_m'] is None
-        assert '拐角' in diag['blocked_reason']
+        assert '拐角' in diag['blocked_reason'] and '0.12' in diag['blocked_reason']
         clock.return_value = 12.
         scan.ranges = [float('inf')] * 8
         b.scan(scan)
@@ -570,6 +582,40 @@ def test_reset_map(tmp_path, transport):
     assert json.loads(b.telemetry_json())['map_ready'] is True
 
 
+@pytest.mark.parametrize('ax,az,gy', [(2.8, 9.39, 0.), (0., 12.2, 0.), (0., 9.8, .66)])
+def test_sim_carry_rejects_drive_impulses_but_stops_for_handling(tmp_path, ax, az, gy):
+    b = Bridge(None, 'mapping', tmp_path, use_sim_time=True)
+    b.ros = Harness(b)
+    b.explore = {'state': 'EXPLORING'}
+    stop = b.ros.explore_clients['stop'].call_async
+    with patch('time.monotonic', return_value=0.) as clock:
+        def sample(x=0., y=0., z=9.8, rate=0.):
+            imu = Imu()
+            imu.linear_acceleration.x, imu.linear_acceleration.y, imu.linear_acceleration.z = x, y, z
+            imu.angular_velocity.y = rate
+            b.imu(imu)
+            clock.return_value += .02
+
+        for _ in range(5):
+            sample()
+        # Two successive 50 Hz samples during an ordinary Gazebo acceleration.
+        sample(12.303, 2.044, 9.801)
+        sample(8.355, -3.507, 9.801)
+        for _ in range(5):
+            sample()
+        stop.assert_not_called()
+        assert not b.dirty_from_carry
+
+        for _ in range(5):
+            sample(ax, z=az, rate=gy)
+        assert b.handling_state == 'airborne'
+        stop.assert_called_once_with(Trigger.Request())
+        b.ros.teleop_pub.publish.assert_called_once_with(Twist())
+        for _ in range(5):
+            sample()
+        assert b.diagnostics['surface_status'] == 'needs_reset'
+
+
 @pytest.mark.parametrize('ax,az,gy', [(.3, .95, 0.), (0., 12.2, 0.), (0., 1., .66)])
 def test_carry_stops_then_resets_once_on_landing(tmp_path, ax, az, gy):
     b = app_bridge('mapping', tmp_path)
@@ -602,6 +648,16 @@ def test_carry_stops_then_resets_once_on_landing(tmp_path, ax, az, gy):
     b.ros.command('explore', {'action': 'start'})
     assert b.map_frame and clients['start'].call_async.call_count == 2
     clients['reset_map'].call_async.assert_called_once()
+
+
+@pytest.mark.parametrize('az,gy', [(5., 0.), (12.2, 0.), (9.8, .66)])
+def test_sim_carry_drive_impulse_cannot_mask_lift_or_rotation(tmp_path, az, gy):
+    b = Bridge(None, 'mapping', tmp_path, use_sim_time=True)
+    imu = Imu()
+    imu.linear_acceleration.x, imu.linear_acceleration.z = 4., az
+    imu.angular_velocity.y = gy
+    b.imu(imu)
+    assert b.handling_state == 'airborne'
 
 
 def test_desk_edge_warning(tmp_path):
@@ -669,7 +725,10 @@ def test_command_logs(tmp_path):
     assert [entry['msg'] for entry in b.logs] == [
         '开始全自动建图', '停止自主建图', '保存地图', '按下紧急停车', '解除紧急停车',
         '发送定点导航目标 (1.00, -2.00)']
-    b.ros.on_goal_response(SimpleNamespace(result=lambda: SimpleNamespace(accepted=False)))
+    with patch.object(b, 'failure') as failure:
+        b.ros.on_goal_response(SimpleNamespace(result=lambda: SimpleNamespace(accepted=False)))
+        failure.assert_called_once_with('goal rejected')
+        assert b.recorder.samples[-1][1]['nav']['goal'] == [1., -2., 0.]
     assert '拒绝' in b.logs[-1]['msg']
 
 
@@ -859,3 +918,90 @@ def test_mode_switch_stops_for_lingering_group_before_swapping_map(tmp_path):
         group.assert_called_once_with(123, 0)
         start.assert_not_called()
     assert b.mode == 'localization' and b.active_map == 'lab'
+
+
+def test_clearance_subscription_and_threshold_change(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    msg, pixels = grid()
+    b.map(msg)
+    b.explore = dict(clearance_m=.22, stop_m=.32)
+    with TestClient(create_app(b, tmp_path)) as client, client.websocket_connect('/ws') as ws:
+        assert ws.receive_bytes() == b.map_frame
+        telemetry(ws)
+        ws.send_json({'type': 'clearance', 'enabled': True})
+        for clearance, stop in [(.22, .32), (.13, .20)]:
+            frame = ws.receive_bytes()
+            assert struct.unpack_from('<BIff', frame) == pytest.approx((3, 1, clearance, stop))
+            mask = cv2.imdecode(np.frombuffer(frame, np.uint8, offset=13), cv2.IMREAD_UNCHANGED)
+            assert not mask[(pixels < 0) | (pixels >= 50), 3].any()
+            assert mask[65, 58, 3] == 160 and mask[65, 50, 3] == 0
+            assert mask[65, 55, 3] == (105 if clearance == .22 else 0)
+            telemetry(ws)
+            b.explore = dict(clearance_m=.13, stop_m=.20)
+        assert telemetry(ws)['map_rev'] == 1
+    np.testing.assert_array_equal(np.asarray(msg.data).reshape(pixels.shape), pixels)
+
+
+def test_failure_records_tf_goal_and_command(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    b.telemetry['pose'] = [1., 2., .3]
+    b.diagnostics['cmd_vx'] = .12
+    b.explore = dict(state='EXPLORING', target=[2., 3., 0.], reason='FRONTIER')
+    RosBridge.on_rosout(b.ros, Log(name='controller_server', level=40,
+                         msg='Exception in transformPose: Lookup would require extrapolation into the future.'))
+    status = dict(state='RECOVERING', reason='clear', recovery_level=1)
+    RosBridge.on_explore(b.ros, String(data=json.dumps(status)))
+    for _ in range(100):
+        if any(entry['tag'] == '复盘' for entry in b.logs):
+            break
+        time.sleep(.01)
+    path, = tmp_path.glob('flight_*.jsonl')
+    before, after = map(json.loads, path.read_text().splitlines())
+    assert before['event'] == 'tf_error' and before['explore']['target'] == [2., 3., 0.]
+    assert after['event'] == 'failure' and after['failure'] == 'clear'
+    assert after['diagnostics']['cmd_vx'] == .12 and after['pose'] == [1., 2., .3]
+    assert after['event_id']
+
+
+def test_explore_records_new_goal_before_next_periodic_sample(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    first, second = [1., 0., 0.], [3., 0., 0.]
+    for target in (first, first, second, second):
+        status = dict(state='EXPLORING', reason='FRONTIER', target=target)
+        RosBridge.on_explore(b.ros, String(data=json.dumps(status)))
+    with patch.object(b, 'failure') as failure:
+        status.update(reason='planner rejected, waiting for clearance', target=None)
+        RosBridge.on_explore(b.ros, String(data=json.dumps(status)))
+        failure.assert_called_once_with(status['reason'])
+    assert [(s['event'], s['explore']['target']) for _, s in b.recorder.samples] == [
+        ('goal_sent', first), ('goal_sent', second)]
+
+
+def test_failure_edges_not_status_heartbeats(tmp_path):
+    b = app_bridge('mapping', tmp_path)
+    with patch.object(b, 'failure') as failure:
+        for state, reason in [('RECOVERING', 'clear'), ('RECOVERING', 'clear'),
+                              ('EXPLORING', 'FRONTIER'), ('RECOVERING', 'clear'),
+                              ('RETURNING', 'no viewpoint'), ('SAVING', 'return blocked'),
+                              ('COMPLETED', 'return blocked')]:
+            RosBridge.on_explore(b.ros, String(data=json.dumps(dict(state=state, reason=reason))))
+        for level in [1, 1, 2]:
+            RosBridge.on_explore(b.ros, String(data=json.dumps(
+                dict(state='RECOVERING', reason='clear', recovery_level=level))))
+        assert [c.args[0] for c in failure.call_args_list] == [
+            'clear', 'clear', 'no viewpoint', 'return blocked', 'clear', 'clear']
+
+
+@pytest.mark.parametrize('sim', [True, False])
+def test_first_interrupt_allows_sim_launch_to_stop_its_bridge_in_order(tmp_path, sim):
+    b = Bridge(None, 'mapping', tmp_path, use_sim_time=sim)
+    proc = b.stack = Mock(pid=123)
+    proc.poll.side_effect = [None, 0, 0]
+    with patch.object(b, '_group_alive', return_value=False), patch('os.killpg') as group:
+        b.stop_stack()
+    if sim:
+        proc.send_signal.assert_called_once_with(signal.SIGINT)
+        group.assert_not_called()
+    else:
+        group.assert_called_once_with(123, signal.SIGINT)
+        proc.send_signal.assert_not_called()

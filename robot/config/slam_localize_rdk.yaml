@@ -16,4 +16,6 @@
     minimum_travel_distance: 0.06
     minimum_travel_heading: 0.10
     scan_buffer_size: 5
+    # Keep the mapping search window when loading a lab pose graph.
+    loop_search_space_dimension: 2.0
     use_map_saver: false

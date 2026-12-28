@@ -67,15 +67,21 @@ TEST(Mask, RequiresTwoFiniteNeighborsForNoiseFiltering) {
 
 TEST(Fusion, AsymmetricEvidence) {
   Evidence e;
-  e.hit(1);
-  e.hit(1);
+  e.hit(1, 4);
+  e.hit(1, 4);
   EXPECT_EQ(e.fuse(0, false, 8, 2, 4), 0);
-  e.hit(2);
+  e.hit(2, 4);
   EXPECT_EQ(e.fuse(0, false, 8, 2, 4), 100);
   EXPECT_EQ(e.fuse(-1, false, 8, 2, 4), 100);
   for (int i = 3; i <= 6; i++)
     e.clear(i);
   EXPECT_EQ(e.fuse(0, false, 0, 2, 4), 0);
+  // A lone noisy return must not resurrect a previously cleared obstacle.
+  e.hit(7, 4);
+  e.hit(7, 4);
+  EXPECT_EQ(e.fuse(0, false, 0, 2, 4), 0);
+  e.hit(8, 4);
+  EXPECT_EQ(e.fuse(0, false, 0, 2, 4), 100);
   Evidence ghost;
   EXPECT_EQ(ghost.fuse(100, false, 3, 2, 4), 100);
   EXPECT_EQ(ghost.fuse(100, false, 4, 2, 4), 0);

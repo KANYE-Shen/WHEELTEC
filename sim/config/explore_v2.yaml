@@ -20,6 +20,17 @@ explorer_node:
     serialize_service: /slam_toolbox/serialize_pose_graph
 
 # Only loaded by Nav2 for autonomous Stage 1. Sensor layers stay live.
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      use_sim_time: true
+      # Retain fused low obstacles after the local depth voxels decay.
+      plugins: [static_layer, obstacle_layer, stvl_layer, inflation_layer]
+      static_layer:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: /map
+        map_subscribe_transient_local: true
+
 global_costmap:
   global_costmap:
     ros__parameters:
@@ -28,7 +39,7 @@ global_costmap:
       trinary_costmap: false
       lethal_cost_threshold: 100
       inflation_layer:
-        inflation_radius: 0.26
+        inflation_radius: 0.36  # Soft approach cost; keep the footprint and doorways unchanged.
       static_layer:
         map_topic: /explore/navigation_map
 controller_server:
@@ -39,7 +50,7 @@ controller_server:
       desired_linear_vel: 0.45
       lookahead_dist: 0.25
       min_approach_linear_velocity: 0.12
-      approach_velocity_scaling_dist: 0.36
+      approach_velocity_scaling_dist: 0.60  # 0.45 m/s scales to 0.12 at the 0.16 m goal tolerance.
 planner_server:
   ros__parameters:
     GridBased:
@@ -47,4 +58,3 @@ planner_server:
       allow_unknown: false
       tolerance: 0.25
       cost_travel_multiplier: 2.5
-      smooth_path: false

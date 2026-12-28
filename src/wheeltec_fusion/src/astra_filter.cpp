@@ -192,6 +192,8 @@ public:
         });
     camera = create_subscription<CameraInfo>("/camera/depth/camera_info", qos,
                                              [this](const CameraInfo &m) { configure(m); });
+    // Process the newest depth pair instead of draining old frames after a stall.
+    qos.keep_last(1);
     raw = create_subscription<Image>("/camera/depth/image_raw", qos,
                                      [this](const Image &m) { process(m, false); });
     masked = create_subscription<Image>("/camera/depth/image_static", qos,

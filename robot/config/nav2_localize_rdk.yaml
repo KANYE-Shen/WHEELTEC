@@ -18,6 +18,11 @@ global_costmap:
     ros__parameters:
       use_sim_time: false
       footprint_padding: 0.06
+      # Bias routes away from observed pedestrian corridors, without closing crossings.
+      trinary_costmap: false
+      lethal_cost_threshold: 100
+      static_layer:
+        map_topic: /explore/navigation_map
       plugins: [static_layer, obstacle_layer, stvl_layer, inflation_layer]
       stvl_layer:
         plugin: spatio_temporal_voxel_layer/SpatioTemporalVoxelLayer
@@ -49,6 +54,7 @@ controller_server:
       xy_goal_tolerance: 0.06
       yaw_goal_tolerance: 0.15
     FollowPath:
+      rotate_to_goal_heading: true  # RotationShim owns yaw; RPP reversing disables heading rotation.
       rotate_to_heading_angular_vel: 1.20
       max_angular_accel: 3.5
       desired_linear_vel: 0.45
@@ -63,4 +69,3 @@ planner_server:
       plugin: nav2_smac_planner/SmacPlanner2D
       tolerance: 0.06
       cost_travel_multiplier: 4.0
-      smooth_path: false

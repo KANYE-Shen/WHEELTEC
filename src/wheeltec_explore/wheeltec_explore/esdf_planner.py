@@ -9,6 +9,9 @@ import numpy as np
 FOV = radians(58.4)
 # Pedestrian radius + corner sweep + goal tolerance + ~7 cm margin.
 STOP_CLEARANCE = .62
+# A transit stop may be followed by an in-place turn: 16 cm goal tolerance
+# plus the 19.1 cm corner sweep, rounded up to whole centimetres.
+TRANSIT_CLEARANCE = .36
 LIVE_WINDOW = .9
 K3 = np.ones((3, 3), np.uint8)
 
@@ -123,6 +126,9 @@ class Plan:
     frontier_count: int
     uncovered_count: int
     plan_ms: float
+    clearance_m: float
+    stop_m: float
+    candidate_count: int
     wait_cause: str = ''
 
 
@@ -186,8 +192,8 @@ class Planner:
         v, u = np.nonzero((grid >= 0) & (grid < 50) & (esdf >= .20))
         distance = np.hypot(u-x, v-y)*g.res
         idx = np.flatnonzero((distance >= .25-1e-6) & (distance <= .90+1e-6))
-        if forward_only:
-            # After a spin, recheck the short step against the newly visible scan.
+        # Don't request an extra spin when already inside the passage margin.
+        if forward_only or esdf[round(y), round(x)] < self.clearance:
             heading = np.arctan2(v[idx]-y, u[idx]-x)+g.origin[2]
             idx = idx[np.cos(heading-pose[2]) >= cos(.35)]
         if not idx.size:
@@ -226,13 +232,44 @@ class Planner:
             return None
         return cv2.distanceTransform(1-tracks, cv2.DIST_L2, 5)*g.res
 
+    def projected_traffic(self, g, traffic, now):
+        """Short forward sweep on confirmed lanes only. Never extend the history."""
+        recent = np.array([(*p, now-t) for p, t in self.pedestrians.items() if 0 <= now-t < .6])
+        if not recent.size:
+            return None
+        # Match the newest 10 Hz returns to a half-second-old sample. Ignore
+        # stationary arcs and jumps too fast to be a walking pedestrian.
+        current, past = recent[recent[:, 2] < .18], recent[recent[:, 2] >= .4]
+        if not len(current) or not len(past):
+            return None
+        delta = current[:, None, :2] - past[:, :2]
+        nearest = np.linalg.norm(delta, axis=2).argmin(axis=1)
+        elapsed = past[nearest, 2] - current[:, 2]
+        velocity = (current[:, :2] - past[nearest, :2])/elapsed[:, None]
+        speed = np.linalg.norm(velocity, axis=1)
+        moving = (speed >= .30) & (speed <= 1.55)
+        if not moving.any():
+            return None
+
+        # One stopping clearance at cruise speed, plus a scan interval.
+        horizon = np.linspace(0., 1.6, 1+int(np.ceil(1.6*1.55/g.res)))
+        points = current[moving, :2] + horizon[:, None, None]*velocity[moving]
+        u, v = np.rint(g.cells(points[..., 0], points[..., 1])).astype(int)
+        supported = g.inside(u, v)
+        # Stop at the first gap; never project through a break onto a different lane.
+        supported[supported] &= traffic[v[supported], u[supported]] < .16
+        supported = np.logical_and.accumulate(supported, axis=0)
+        clear = np.ones(g.shape, np.uint8)
+        clear[v[supported], u[supported]] = 0
+        return cv2.distanceTransform(clear, cv2.DIST_L2, 5)*g.res
+
     def fail(self, target, now):
         x, y = target[:2]
         repeat = any((x-u)**2+(y-v)**2 < .45**2 for u, v, _ in self.failures)
         self.failures.append((x, y, np.inf if repeat else now+90))
 
     def record_gaze(self, target, now):
-        self.gazes[tuple(np.rint(np.array(target[:2])/.35))] = now+self.cooldown
+        self.gazes[tuple(target[:2])] = now+self.cooldown
 
     def _gaze(self, grid, g, pose, seen, now):
         occupied = grid >= 50
@@ -256,9 +293,10 @@ class Planner:
         turn = np.arccos(np.clip(np.cos(a-pose[2]), -1, 1))
         confirmed = seen[np.rint(v).astype(int), np.rint(u).astype(int)]
         ok = (d >= self.near) & (d <= self.far) & (turn > FOV/2) & (confirmed == 0)
-        for (i, j), expiry in self.gazes.items():
+        # A one-cell map shift can cross a bin edge without revealing a new object.
+        for (gx, gy), expiry in self.gazes.items():
             if expiry > now:
-                ok &= (np.rint(x/.35) != i) | (np.rint(y/.35) != j)
+                ok &= (x-gx)**2+(y-gy)**2 >= .35**2
         idx = np.flatnonzero(ok)
         if idx.size:
             rx, ry = g.cells(*pose[:2])
@@ -286,7 +324,7 @@ class Planner:
 
     @staticmethod
     def _crossing_waypoint(g, pose, goal, u, v, col, row, areas, safe, esdf, traffic):
-        curb = safe & (traffic >= STOP_CLEARANCE) & (esdf >= .30)
+        curb = safe & (traffic >= STOP_CLEARANCE) & (esdf >= TRANSIT_CLEARANCE)
         if traffic[v, u] <= .95:
             # Choose the shortest straight exit, not a diagonal toward the view.
             y, x = np.nonzero(curb & (areas == areas[row, col]))
@@ -302,9 +340,13 @@ class Planner:
         # Approach on this side, including when Nav2 stopped short of the curb.
         y, x = np.nonzero(curb & (areas == areas[v, u]) & (traffic <= .95))
         if x.size:
-            i = ((x-col)**2+(y-row)**2).argmin()
+            # A curb near the view can require a detour across the whole room.
+            # For equal total distance prefer the stop nearer the far side.
+            onward = np.hypot(x-col, y-row)
+            i = np.lexsort((onward, np.hypot(x-u, y-v)+onward))[0]
             wx, wy = g.world(x[i], y[i])
-            if np.hypot(wx-pose[0], wy-pose[1]) > .12:
+            # Nav2 already accepts stops within its 0.16 m XY goal tolerance.
+            if np.hypot(wx-pose[0], wy-pose[1]) > .16:
                 return wx, wy, atan2(goal[1]-wy, goal[0]-wx)
 
     def _detour(self, g, u, v, col, row, safe, esdf, traffic):
@@ -316,7 +358,7 @@ class Planner:
         y = np.clip(np.rint(v+r*np.sin(angle)).astype(int), 0, g.shape[0]-1)
         lane_free = safe & (traffic >= .50)
         visible = np.logical_and.accumulate(lane_free[y, x], axis=0)
-        stops = visible & (r*g.res >= .45) & (traffic[y, x] >= STOP_CLEARANCE) & (esdf[y, x] >= .28)
+        stops = visible & (r*g.res >= .45) & (traffic[y, x] >= STOP_CLEARANCE) & (esdf[y, x] >= TRANSIT_CLEARANCE)
         x, y = x[stops], y[stops]
         if not x.size:
             return None
@@ -346,7 +388,8 @@ class Planner:
         # Do not let a tight doorway (< 2*clearance, passable by 0.237 m wide mini_4wd)
         # pinch the robot into a tiny pocket and falsely report 100% map coverage.
         if clearance > .16 and np.count_nonzero(safe) < .75*np.count_nonzero(free & (esdf >= .16)):
-            esdf, safe = reachability(grid, g, pose, .16)
+            clearance = .16
+            esdf, safe = reachability(grid, g, pose, clearance)
         unknown = grid < 0
         band = cv2.distanceTransform((~safe).astype(np.uint8), cv2.DIST_L2, 5)*g.res <= .35
         accessible = band & free & (esdf >= .05-1e-6)
@@ -355,9 +398,12 @@ class Planner:
         fronts = components(free & (cv2.dilate(unknown.astype(np.uint8), K3) > 0), self.min_frontier)
         gaps = components(band & ~unknown & (seen == 0), self.min_uncovered)
 
+        min_travel, min_clear = (.22, .20) if relaxed else (.36, .32)
+        candidates = 0
+
         def result(kind, target=None, *, wait_cause=''):
             return Plan(kind, target, known, ratio, len(fronts), len(gaps),
-                        (perf_counter()-start)*1000, wait_cause)
+                        (perf_counter()-start)*1000, clearance, min_clear, candidates, wait_cause)
 
         rx, ry = g.cells(*pose[:2])
         u, v = round(rx), round(ry)
@@ -365,7 +411,7 @@ class Planner:
         if self._person_near_robot(pose, now):
             return result('WAIT', wait_cause='near')
         traffic = self.traffic(g, now)
-        if (self.gaze_enabled and not yield_gaze and g.inside(u, v) and esdf[v, u] >= .21
+        if (self.gaze_enabled and not yield_gaze and g.inside(u, v) and esdf[v, u] >= max(.21, min_clear)
                 and (traffic is None or traffic[v, u] >= STOP_CLEARANCE)):
             target = self._gaze(grid, g, pose, seen, now)
             if target:
@@ -376,12 +422,16 @@ class Planner:
         travel = np.hypot(x-pose[0], y-pose[1])
         # A standoff must also leave room for the goal tolerance and skid
         # during alignment. Narrow aisles are still usable in transit.
-        min_travel, min_clear = (.22, .20) if relaxed else (.36, .32)
         valid = (travel >= min_travel) & (esdf[rows, cols] >= min_clear)
         self.deferred = [entry for entry in self.deferred if entry[2] > now]
+        # A failed stop is still traversable. Exclude it from intermediate
+        # crossing/detour stops as well as the final observation point.
+        stop_esdf = esdf.copy()
         for bx, by, until in self.failures + self.deferred:
             if until > now:
-                valid &= (x-bx)**2+(y-by)**2 >= .45**2
+                near_failure = (x-bx)**2+(y-by)**2 < .45**2
+                valid &= ~near_failure
+                stop_esdf[rows[near_failure], cols[near_failure]] = 0
         if not relaxed:
             for bx, by in self.visits:
                 valid &= (x-bx)**2+(y-by)**2 >= .55**2
@@ -411,6 +461,7 @@ class Planner:
                 if clear.any():
                     valid[ids] = clear
         cols, rows = cols[valid], rows[valid]
+        candidates = int(cols.size)
         merit = (1+.5*esdf[rows, cols])/(travel[valid]+.6)
         crossing = np.zeros(cols.size, bool)
         my_area = 0
@@ -432,16 +483,18 @@ class Planner:
                 my_area = int(areas[av, au])
                 if my_area > 0:
                     crossing = areas[rows, cols] != my_area
+            # Prefer local stops outside the yield radius; keep crossing dashes short.
+            merit *= np.where(crossing, 1., np.minimum(traffic[rows, cols], .95))
 
         blocked = grid >= 50
-        # Exhaust reachable views on this side before committing to a crossing.
+        # Finish visible frontiers before revisiting known floor for depth coverage.
         tasks = [('FRONTIER', fronts, .65, 1.8)]
         if ratio < self.threshold:
             tasks.append(('COVERAGE', gaps, 1., 2.2))
-        for cross in (False, True):
-            if cross and not crossing.any():
-                break
-            for kind, clusters, near, far in tasks:
+        sides = (False, True) if crossing.any() else (False,)
+        wait_cause = 'deferred' if self.deferred else ''
+        for kind, clusters, near, far in tasks:
+            for cross in sides:
                 choice = self._view(kind, clusters, near, far, crossing == cross,
                                     g, rows, cols, merit, esdf, blocked)
                 if choice is None:
@@ -451,16 +504,18 @@ class Planner:
                     return result(kind, goal)
                 col, row = cols[chosen], rows[chosen]
                 if cross and my_area > 0 and (traffic[av, au] > .95 or np.hypot(goal[0]-pose[0], goal[1]-pose[1]) > 1.55):
-                    staged = self._crossing_waypoint(g, pose, goal, au, av, col, row, areas, safe, esdf, traffic)
+                    staged = self._crossing_waypoint(g, pose, goal, au, av, col, row, areas, safe, stop_esdf, traffic)
                     if staged is not None:
                         goal = staged
                         kind = 'TRANSIT'
                 direct = sight(traffic < .46, np.array([col]), np.array([row]), u, v)[0]
                 if not direct and not cross and departure is None:
-                    via = self._detour(g, u, v, col, row, safe, esdf, traffic)
+                    via = self._detour(g, u, v, col, row, safe, stop_esdf, traffic)
                     if via:
                         if self._busy_crossing(pose, via, now):
-                            return result('WAIT', wait_cause='detour')
+                            # Other frontiers may have an independent, clear approach.
+                            wait_cause = 'detour'
+                            continue
                         return result('TRANSIT', via)
                 if (direct and not cross) or not (yield_gaze or self._busy_crossing(pose, goal, now)):
                     return result(kind, goal)
@@ -468,15 +523,19 @@ class Planner:
                 # on this side. Only the sensor fusion pipeline may clear them.
                 uncertain = components(blocked & (traffic < .30), 2)
                 local = np.flatnonzero(~crossing)
-                if uncertain.size and local.size and departure is None:
+                if local.size and departure is None:
                     local = local[np.argsort(-merit[local])[:256]]
                     visible = sight(~safe | (traffic < .46), cols[local], rows[local], u, v)
-                    recheck = self._view('RECHECK', uncertain, .85, 2.4, visible, g,
-                                         rows[local], cols[local], merit[local], esdf, blocked)
-                    if recheck:
-                        return result('RECHECK', recheck[1])
+                    # A busy crossing need not idle a reachable survey on this side.
+                    for task, objects, lo, hi in [('RECHECK', uncertain, .85, 2.4), *tasks[1:]]:
+                        if task == 'COVERAGE':
+                            visible &= traffic[rows[local], cols[local]] >= .95
+                        alternate = self._view(task, objects, lo, hi, visible, g,
+                                               rows[local], cols[local], merit[local], esdf, blocked)
+                        if alternate and (task == 'RECHECK' or not self._busy_crossing(pose, alternate[1], now)):
+                            return result(task, alternate[1])
                 return result('WAIT', wait_cause='crossing')
-        return result('WAIT', wait_cause='deferred') if self.deferred else result('DONE')
+        return result('WAIT', wait_cause=wait_cause) if wait_cause else result('DONE')
 
     @staticmethod
     def _view(kind, clusters, near, far, eligible, g, rows, cols, merit, esdf, blocked):
@@ -491,18 +550,18 @@ class Planner:
                 continue
             if kind == 'FRONTIER':
                 clear = esdf[rows[idx], cols[idx]]
-                top = idx[clear == clear.max()]
-                i = top[merit[top].argmax()]
+                idx = idx[np.lexsort((-merit[idx], -clear))]
             else:
-                # Test the highest scoring rays first in bounded batches.
                 idx = idx[np.argsort(-merit[idx])]
-                for batch in np.array_split(idx, (len(idx)+127)//128):
-                    visible = sight(blocked, cols[batch], rows[batch], cx, cy, skip=1)
-                    if visible.any():
-                        i = batch[visible.argmax()]
-                        break
-                else:
-                    continue
+            # A spacious stop across a wall cannot observe this frontier.
+            for start in range(0, len(idx), 128):
+                batch = idx[start:start+128]
+                visible = sight(blocked, cols[batch], rows[batch], cx, cy, skip=1)
+                if visible.any():
+                    i = batch[visible.argmax()]
+                    break
+            else:
+                continue
             if merit[i]*gain > best:
                 best = merit[i]*gain
                 wx, wy = g.world(cols[i], rows[i])

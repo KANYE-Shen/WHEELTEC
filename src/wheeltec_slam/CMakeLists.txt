@@ -18,5 +18,8 @@ if(BUILD_TESTING)
   add_executable(test_motion_gate test/test_motion_gate.cpp)
   target_include_directories(test_motion_gate PRIVATE include)
   add_test(NAME motion_gate COMMAND test_motion_gate)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME slam_shutdown COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_slam_shutdown.py $<TARGET_FILE:motion_gated_slam>)
 endif()
 ament_package()

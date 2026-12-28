@@ -41,6 +41,7 @@ local_costmap:
         scan:
           topic: /scan
           data_type: LaserScan
+          max_obstacle_height: 1.8  # Source default is 0 on Humble; laser is 0.161 m above floor.
           marking: true
           clearing: true
       inflation_layer:
@@ -73,6 +74,7 @@ global_costmap:
         scan:
           topic: /scan
           data_type: LaserScan
+          max_obstacle_height: 1.8  # Source default is 0 on Humble; laser is 0.161 m above floor.
           marking: true
           clearing: true
       inflation_layer:

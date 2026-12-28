@@ -5,7 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 
@@ -20,6 +20,8 @@ def generate_launch_description():
                     camera_pitch_error_deg='0.0', skid_noise='1.0', dropout='auto')
     args = [DeclareLaunchArgument(k, default_value=v) for k, v in defaults.items()]
     args.append(DeclareLaunchArgument('mode', default_value='mapping', choices=['mapping', 'localization']))
+    args.append(DeclareLaunchArgument('visual_slam', default_value=EnvironmentVariable(
+            'WHEELTEC_VISUAL_SLAM', default_value='false'), choices=['true', 'false']))
     args.append(DeclareLaunchArgument('map_file', default_value=''))
     args.append(DeclareLaunchArgument('unmasked_baseline', default_value='false'))
     args.append(DeclareLaunchArgument('explore', default_value='false'))
@@ -28,7 +30,11 @@ def generate_launch_description():
     args.append(DeclareLaunchArgument('explore_timeout_s', default_value='170.0'))
     world = IncludeLaunchDescription(PythonLaunchDescriptionSource(str(HERE / 'sim_world.launch.py')),
                                      launch_arguments={k: LaunchConfiguration(k) for k in defaults}.items())
-    return LaunchDescription([*args, world, OpaqueFunction(function=stack)])
+    vision = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(HERE.parents[1] / 'robot/launch/visual_slam.launch.py')),
+        condition=IfCondition(LaunchConfiguration('visual_slam')),
+        launch_arguments={'camera': 'fortress', 'use_sim_time': 'true'}.items())
+    return LaunchDescription([*args, world, vision, OpaqueFunction(function=stack)])
 
 
 def stack(context):
@@ -98,13 +104,22 @@ def stack(context):
         name='lifecycle_manager_nav2', extra_arguments=IPC,
         parameters=[{'use_sim_time': True, 'autostart': True,
                      'node_names': ['collision_monitor'] + [s[0] for s in servers]}]))
+    # On Humble the behavior server unloads its plugins before LifecycleNode
+    # releases their publisher weak refs. Keep those libraries mapped until
+    # this container exits. The isolated executor also needs rclcpp_components >=16.0.22.
+    preload = 'libnav2_spin_behavior.so libnav2_back_up_behavior.so libnav2_wait_behavior.so'
     nav = ComposableNodeContainer(
         name='nav2_container', namespace='', package='rclcpp_components',
         executable='component_container_isolated', output='screen',
+        additional_env={'LD_PRELOAD': (context.environment.get('LD_PRELOAD', '') + ' ' + preload).strip()},
         arguments=['--ros-args'] + [arg for cfg in configs for arg in ('--params-file', cfg)],
         composable_node_descriptions=components)
     mux = Node(package='twist_mux', executable='twist_mux', name='twist_mux',
                parameters=[str(CFG / 'twist_mux.yaml')], remappings=[('cmd_vel_out', '/cmd_vel_mux')])
     monitor = Node(package='nav2_collision_monitor', executable='collision_monitor',
                    name='collision_monitor', parameters=[str(CFG / 'collision_monitor.yaml')])
-    return [perception, slam, mux, monitor, nav] if localize else [perception, slam, baseline, mux, monitor, nav, explorer]
+    if localize:
+        traffic = Node(package='wheeltec_explore', executable='traffic_map',
+                       parameters=[{'use_sim_time': True}])
+        return [perception, slam, mux, monitor, traffic, nav]
+    return [perception, slam, baseline, mux, monitor, nav, explorer]

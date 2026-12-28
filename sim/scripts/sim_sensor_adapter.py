@@ -110,6 +110,7 @@ class Adapter(Node):
         ]:
             setattr(self, callback.__name__ + '_pub', self.create_publisher(kind, output, 5))
             self.create_subscription(kind, '/sim/'+topic, callback, qos_profile_sensor_data)
+        self.color_info_pub = self.create_publisher(CameraInfo, '/camera/color/camera_info', 5)
         self.box_pub = self.create_publisher(String, '/perception/person_boxes', 5)
 
     def broadcast_frames(self):
@@ -170,6 +171,15 @@ class Adapter(Node):
         msg.header.frame_id = DEPTH_FRAME
         self.k = msg.k[0], msg.k[4], msg.k[2], msg.k[5]
         self.info_pub.publish(msg)
+        # Same optical centre in Fortress. Apply the pixel-centre convention of resize().
+        msg.header.frame_id = COLOR_FRAME
+        msg.width, msg.height = 640, 480
+        for matrix, stride in ((msg.k, 3), (msg.p, 4)):
+            matrix[0] *= 2
+            matrix[stride+1] *= 2
+            matrix[2] = 2*matrix[2]+.5
+            matrix[stride+2] = 2*matrix[stride+2]+.5
+        self.color_info_pub.publish(msg)
 
     def color(self, msg):
         msg.header.frame_id = COLOR_FRAME
@@ -225,12 +235,33 @@ class Adapter(Node):
         self.imu_pub.publish(msg)
 
 
-if __name__ == '__main__':
+def main():
+    import signal
     from rclpy.executors import ExternalShutdownException
-    rclpy.init()
+    from rclpy.signals import SignalHandlerOptions
+
+    # Finish the current conversion and any resulting publication before shutdown.
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = Adapter()
+    executor = rclpy.get_global_executor()
+    executor.add_node(node)
     try:
-        rclpy.spin(Adapter())
-    except (KeyboardInterrupt, ExternalShutdownException):
+        while not stopping and rclpy.ok():
+            executor.spin_once(timeout_sec=.1)
+    except ExternalShutdownException:
         pass
     finally:
+        node.destroy_node()
         rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

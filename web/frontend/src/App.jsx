@@ -68,7 +68,7 @@ const NAV_STATUS_ZH = {
 };
 
 const strategies = [
-  '常规探索策略', 'L1 脱困：清图 + 放宽阈值', 'L2 脱困：主动退离拐角', 'L3 激进脱困：大角切出 + 屏蔽死角',
+  '常规探索策略', 'L1 脱困：清除全局代价，保留局部观测', 'L2 脱困：转向开阔处短移', 'L3 脱困：屏蔽受阻目标，重新选点',
 ];
 
 const surfaceWarnings = {
@@ -91,9 +91,9 @@ function Situation({ explore, diagnostics: d, onReset, canReset }) {
       {surface === 'needs_reset' && <button disabled={!canReset} onClick={onReset}>立即清空旧图</button>}
     </div>}
     <div className="readings">
-      <span>前净空 <b>{metric(d?.front_clear_m)}</b></span>
-      <span>最近障碍 <b>{metric(d?.min_scan_m)}</b></span>
-      <span title="下发的线速度 / 角速度">车速 <b>{speed(d?.cmd_vx, 'm/s')} / {speed(d?.cmd_wz, 'rad/s')}</b></span>
+      <span>前方测距 <b>{metric(d?.front_clear_m)}</b></span>
+      <span>最近回波 <b>{metric(d?.min_scan_m)}</b></span>
+      <span title="下发的线速度 / 角速度">速度指令 <b>{speed(d?.cmd_vx, 'm/s')} / {speed(d?.cmd_wz, 'rad/s')}</b></span>
       <span>行人 <b>{d?.persons ?? '—'}</b></span>
     </div>
     <div className="strategy">
@@ -277,7 +277,7 @@ export default function App() {
   }
   const outcome = explore.state === 'COMPLETED' && {
     'time budget': '时间已到', 'operator save': '手动保存', 'return blocked': '返航受阻',
-    'inspection complete': '巡检结束', returned: '已返航',
+    'inspection complete': '巡检结束', 'no viewpoint': '无可用观察点', returned: '已返航',
   }[explore.reason];
   const exploreLabel = outcome || EXPLORE_STATE_ZH[explore.state] || explore.state || '阶段一';
   const navLabel = ready && !mapping ? (NAV_STATUS_ZH[nav.status] || nav.status || '待命') : '阶段二';
@@ -297,7 +297,7 @@ export default function App() {
     </header>
     <div className="workspace">
       <div className="viewport">
-        <MapCanvas map={map} telemetry={t} tool={selected} onTool={setTool} onTarget={target} />
+        <MapCanvas map={map} mask={session.mask} send={send.current} telemetry={t} tool={selected} onTool={setTool} onTarget={target} />
         {camera && <div className="pip"><div>Astra 实时彩色画面<button onClick={toggleCamera} aria-label="关闭相机"><X size={17}/></button></div>
           {cameraUrl ? <img src={cameraUrl} alt="Astra 实时画面"/> : <p>等待相机画面传输…</p>}</div>}
         <footer><span>X <b>{metric(t?.pose?.[0])}</b></span><span>Y <b>{metric(t?.pose?.[1])}</b></span>

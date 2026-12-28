@@ -7,5 +7,10 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>slam_toolbox</depend>
   <depend>std_srvs</depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>tf2_ros_py</test_depend>
+  <test_depend>geometry_msgs</test_depend>
+  <test_depend>nav_msgs</test_depend>
+  <test_depend>sensor_msgs</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

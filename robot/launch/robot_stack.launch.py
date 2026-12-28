@@ -8,7 +8,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import AnyLaunchDescriptionSource, PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import EnvironmentVariable, LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 
@@ -27,6 +27,8 @@ def generate_launch_description():
         DeclareLaunchArgument('enable_hardware', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('enable_bpu', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('explore_autostart', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('visual_slam', default_value=EnvironmentVariable(
+            'WHEELTEC_VISUAL_SLAM', default_value='false'), choices=['true', 'false']),
         OpaqueFunction(function=stack),
     ])
 
@@ -83,14 +85,19 @@ def stack(context):
     bpu = IfCondition(LaunchConfiguration('enable_bpu')).evaluate(context)
     explore_autostart = IfCondition(LaunchConfiguration('explore_autostart')).evaluate(context)
 
+    visual = IfCondition(LaunchConfiguration('visual_slam', default='false')).evaluate(context)
     actions = []
+    if visual:
+        actions.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(HERE / 'visual_slam.launch.py')),
+            launch_arguments={'camera': 'astra', 'use_sim_time': 'false'}.items()))
     if hw:
         wheeltec_share = Path(get_package_share_directory('turn_on_wheeltec_robot')) / 'launch'
         for name in ('base_serial.launch.py', 'robot_mode_description.launch.py', 'wheeltec_lidar.launch.py'):
             actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(wheeltec_share / name))))
         actions.append(Node(
             package='robot_localization', executable='ekf_node', name='ekf_filter_node',
-            parameters=[str(CFG / 'ekf_rdk.yaml')],
+            parameters=[str(CFG / 'ekf_rdk.yaml')] + ([{'odom1': '/vision/vo'}] if visual else []),
             remappings=[('odometry/filtered', '/odom_combined')],
         ))
         astra_share = Path(get_package_share_directory('astra_camera')) / 'launch'
@@ -221,7 +228,10 @@ def stack(context):
         parameters=[str(CFG / 'collision_monitor_rdk.yaml')],
     )
     actions.extend([perception, slam, mux, monitor, nav])
-    if not localize:
+    if localize:
+        actions.append(Node(package='wheeltec_explore', executable='traffic_map',
+                            parameters=[{'use_sim_time': False}]))
+    else:
         actions.append(Node(
             package='wheeltec_explore', executable='explorer_node', name='explorer_node',
             parameters=[str(CFG / 'explore_rdk.yaml'), {

@@ -125,6 +125,16 @@ def test_slam_motion_gate_and_localization_contract():
         assert slam['minimum_travel_distance'] == 0.
         assert slam['stationary_keyframe_distance'] == .03 and slam['minimum_travel_heading'] == .1
         assert slam['scan_queue_size'] == 3
+        # Lab: avoid jumping across a whole repeated furniture bay on closure.
+        assert slam.get('do_loop_closing', True)
+        assert slam['loop_search_space_dimension'] == 2.0
+        # Only the simulated EKF has measured sub-0.05 degree yaw P95 here.
+        assert slam.get('angle_variance_penalty', 1.) == (1. if paused else .01)
+    # slam_toolbox reconfigures the mapper after deserialization.
+    for path in (CFG/'slam_localize_rdk.yaml', SIM/'slam_localize_v2.yaml'):
+        localize = params(yaml.safe_load(path.read_text()), '/**')
+        assert localize.get('do_loop_closing', True)
+        assert localize.get('loop_search_space_dimension', 8.) == 2.
     for folder in (ROBOT, SIM.parent):
         tree = ET.parse(folder/'config/nav2_bt_stage2.xml')
         assert float(tree.find('.//RateController').get('hz')) == 2.
@@ -160,6 +170,7 @@ def test_launch_structure_without_hardware(mode):
             'wheeltec_fusion::AstraObstacleFilterNode'} <= plugins
     mapping = mode == 'mapping'
     assert ('explorer_node' in executables) == mapping
+    assert ('traffic_map' in executables) != mapping
     assert ('motion_gated_slam' in executables) == mapping
     assert ('wheeltec_fusion::PoseGraphMapFuserNode' in plugins) == mapping
     assert ('localization_slam_toolbox_node' in executables) != mapping
@@ -230,3 +241,115 @@ def test_no_stvl_or_mux_uses_local_fallback_without_depth_clearing(tmp_path, mon
                 assert layer['astra']['clearing'] is False
                 sources[scope] = layer['astra']['topic']
     assert sources == {'local_costmap': '/fusion/obstacle_points', 'global_costmap': '/fusion/static_points'}
+
+
+def test_localization_aligns_to_requested_final_heading():
+    for loc in (config('nav2_localize'), yaml.safe_load((SIM/'nav2_localize_v2.yaml').read_text())):
+        controller = params(loc, 'controller_server')
+        assert controller['goal_checker']['yaw_goal_tolerance'] < .2
+        assert controller['FollowPath'].get('rotate_to_goal_heading') is True
+
+
+def test_mapping_keeps_fused_low_obstacles_in_local_costmap():
+    for explore in (config('explore'), yaml.safe_load((SIM/'explore_v2.yaml').read_text())):
+        local = params(explore, 'local_costmap')
+        assert local['plugins'] == ['static_layer', 'obstacle_layer', 'stvl_layer', 'inflation_layer']
+        assert local['static_layer']['map_topic'] == '/map'
+        assert local['static_layer']['map_subscribe_transient_local']
+
+
+def test_exploration_global_cost_field_and_approach_match():
+    for explore in (config('explore'), yaml.safe_load((SIM/'explore_v2.yaml').read_text())):
+        cost = params(explore, 'global_costmap')
+        assert cost['inflation_layer']['inflation_radius'] == .36
+        assert cost['footprint_padding'] == .015
+        assert params(explore, 'controller_server')['FollowPath']['approach_velocity_scaling_dist'] == .60
+
+
+def test_cold_reload_uses_soft_routes_only_in_global_planner():
+    for loc in (config('nav2_localize'), yaml.safe_load((SIM/'nav2_localize_v2.yaml').read_text())):
+        global_map = params(loc, 'global_costmap')
+        assert global_map['static_layer']['map_topic'] == '/explore/navigation_map'
+        assert not global_map['trinary_costmap'] and global_map['lethal_cost_threshold'] == 100
+        assert params(loc, 'local_costmap')['static_layer']['map_topic'] == '/map'
+
+
+@pytest.mark.parametrize('path', [CFG/'nav2_rdk.yaml', SIM/'nav2_v2.yaml'])
+@pytest.mark.parametrize('name', ['local_costmap', 'global_costmap'])
+def test_lidar_returns_survive_the_source_height_filter(path, name):
+    # Humble 1.1.20 filters transformed z per observation source before the layer.
+    layer = params(yaml.safe_load(path.read_text()), name)['obstacle_layer']
+    scan = layer['scan']
+    assert 'scan' in layer['observation_sources'].split() and scan['topic'] == '/scan'
+    assert scan['marking'] and scan['clearing']
+    assert scan.get('min_obstacle_height', 0.) <= .161 < scan.get('max_obstacle_height', 0.)
+
+
+@pytest.mark.parametrize('source, sim_time', [('fortress', True), ('astra', False), ('astra', True)])
+def test_visual_slam_is_independent_of_motion_and_navigation_tf(source, sim_time):
+    from launch import LaunchContext
+    module = load_module(ROBOT / 'launch/visual_slam.launch.py')
+    context = LaunchContext()
+    context.launch_configurations.update(camera=source, use_sim_time=str(sim_time).lower(),
+                                         database_path='/tmp/vision.db')
+    with patch.object(module, 'Node') as create:
+        module.stack(context)
+    nodes = {call.kwargs['name']: call.kwargs for call in create.call_args_list}
+    assert ('register' in nodes) == (source == 'astra')
+    for name, node in nodes.items():
+        if name.startswith('rectify_'):
+            # image_transport also publishes image_rect/compressed and siblings.
+            channel = name.removeprefix('rectify_')
+            assert node['namespace'] == 'vision/' + channel
+            assert dict(node['remappings'])['image'] == f'/camera/{channel}/image_raw'
+        else:
+            assert node['namespace'] == 'vision'
+        params = node['parameters'][0]
+        assert params['use_sim_time'] is sim_time
+        if name in ('rgbd_odometry', 'rtabmap'):
+            assert params['publish_tf'] is False
+    rgbd = dict(nodes['rgbd_odometry']['remappings'])
+    assert rgbd['depth/image'] == ('/camera/depth/image_raw' if source == 'fortress'
+                                   else '/vision/depth_registered/image_rect')
+    assert rgbd['rgb/camera_info'] == '/camera/color/camera_info'
+    assert rgbd['odom'] == '/vision/vo'
+    assert 'ekf_node' not in {node['executable'] for node in nodes.values()}
+    slam = nodes['rtabmap']
+    assert dict(slam['remappings'])['scan'] == '/scan_static'
+    assert slam['parameters'][0]['odom_frame_id'] == 'odom_combined'
+    assert slam['parameters'][0]['Grid/Sensor'] == '2'
+    assert slam['parameters'][0]['map_frame_id'] == 'vision_map'
+    assert slam['parameters'][0]['database_path'] == '/tmp/vision.db'
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_visual_velocity_opt_in_on_the_existing_filter(enabled):
+    from launch import LaunchContext
+    from launch_ros.actions import Node
+
+    for path, cfg in [(ROBOT/'launch/robot_stack.launch.py', CFG/'ekf_rdk.yaml'),
+                      (SIM.parent/'launch/sim_world.launch.py', SIM/'ekf_sim.yaml')]:
+        module = load_module(path)
+        ctx = LaunchContext()
+        ctx.launch_configurations.update(visual_slam=str(enabled).lower(), mode='mapping',
+            enable_hardware='true', enable_bpu='false', explore_autostart='false', map_file='',
+            tier='tier1_thin_legs', gui='false', seed='0', camera_pitch_deg='0',
+            camera_pitch_error_deg='0', skid_noise='1', scan_sigma='.01', dropout='auto')
+        with (patch.object(module, 'Node', wraps=Node) as create,
+              patch.object(module, 'get_package_share_directory', return_value='/tmp', create=True)):
+            if path.name == 'robot_stack.launch.py':
+                module.stack(ctx)
+            else:
+                from launch.events import Shutdown
+                module.start(ctx)[0].event_handler.handle(Shutdown(), ctx)
+        ekf, = [c.kwargs['parameters'] for c in create.call_args_list
+                if c.kwargs.get('executable') == 'ekf_node']
+        assert ekf[0] == str(cfg)
+        base = params(yaml.safe_load(cfg.read_text()), 'ekf_filter_node')
+        assert 'odom1' not in base and base['imu0'] == '/imu/data_raw'
+        if enabled:
+            assert ekf[1] == {'odom1': '/vision/vo'}
+            assert np.flatnonzero(base['odom1_config']).tolist() == [6, 7]
+            assert base['odom1_twist_rejection_threshold'] == 3.0
+        else:
+            assert len(ekf) == 1

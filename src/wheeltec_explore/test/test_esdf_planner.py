@@ -33,6 +33,7 @@ def test_frontier_standoff_and_blacklist():
     seen = np.ones_like(grid, np.uint8)
     plan = p.plan_next_target(grid, G, POSE, seen, 0.)
     assert plan.kind == 'FRONTIER' and plan.frontier_count == 1
+    assert (plan.clearance_m, plan.stop_m) == (.22, .32)
     x, y, yaw = plan.target
     assert .65 <= hypot(x-2.95, y+.025) <= 1.8
     assert abs(yaw) < .1
@@ -347,6 +348,7 @@ def test_narrow_doorway_does_not_pinch_alcove_into_false_done():
     p = Planner(gaze_enabled=False)
     plan = p.plan_next_target(grid, G, POSE, seen, 1.)
     assert plan.kind == 'COVERAGE' and plan.astra_coverage_ratio < .75
+    assert plan.clearance_m == .16
 
 
 def test_relaxed_view_from_tight_corner_is_temporary():
@@ -359,6 +361,7 @@ def test_relaxed_view_from_tight_corner_is_temporary():
     assert p.plan_next_target(grid, G, POSE, seen, 0.).target is None
     plan = p.plan_next_target(grid, G, POSE, seen, 1., relax_level=1)
     assert plan.kind == 'FRONTIER' and .22 <= hypot(*plan.target[:2]) < .36
+    assert (plan.clearance_m, plan.stop_m) == (.13, .20)
     assert p.plan_next_target(grid, G, POSE, seen, 2.).target is None
     p.pedestrians = {(.5, 0.): 3.}
     assert p.plan_next_target(grid, G, POSE, seen, 3., relax_level=2).kind == 'WAIT'
@@ -375,8 +378,8 @@ def test_relaxed_snap_reaches_free_pocket_beyond_normal_radius():
 
 def test_escape_pose_uses_visible_clearance_and_live_scan():
     grid = np.zeros(G.shape, np.int8)
-    grid[:, :98] = 100
-    grid[:98, :] = 100
+    grid[:, :96] = 100  # 25 cm leaves space to choose a turn.
+    grid[:96, :] = 100
     p = Planner()
     x, y, a = p.escape_pose(grid, G, POSE)
     assert .25 <= hypot(x, y) <= .90 and min(x, y) >= .60 - 1e-6
@@ -391,3 +394,187 @@ def test_escape_pose_does_not_cross_wall_or_select_unknown():
     grid[98:103, 98:120] = 0
     grid[:, 103] = 100
     assert Planner().escape_pose(grid, G, POSE) is None
+
+
+def test_frontier_view_requires_sight_not_just_maximum_clearance():
+    # The wider stop (left) is behind a wall. The right stop sees the frontier.
+    blocked = np.zeros(G.shape, bool)
+    blocked[:, 110] = True
+    esdf = np.zeros(G.shape)
+    esdf[100, [100, 115]] = [.50, .35]
+    args = ('FRONTIER', [(130, 100, 8)], .65, 1.8, np.ones(2, bool), G,
+            np.array([100, 100]), np.array([100, 115]), np.ones(2), esdf, blocked)
+    assert Planner._view(*args)[0] == 1
+    blocked[:, 120] = True
+    assert Planner._view(*args) is None
+
+
+def test_prefer_view_outside_live_yield_radius_when_alternatives_exist():
+    # The current pose is 70 cm from a shuttle path; a stop along it gets
+    # interrupted on every pass. An equally close view exists further away.
+    grid = np.zeros(G.shape, np.int8)
+    seen = np.ones_like(grid, np.uint8)
+    grid[:, :60] = 100  # A wall makes the closer-to-lane stop slightly wider.
+    seen[98:103, 136:141] = 0
+    p = Planner(gaze_enabled=False, target_astra_coverage=1.)
+    lane = np.broadcast_to(abs(np.arange(200)[:, None]-86)*G.res, G.shape)
+    p.traffic = lambda g, now: lane
+    plan = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert plan.kind == 'COVERAGE'
+    assert plan.target[1] + .70 >= .95
+
+
+def test_open_crossing_to_frontier_before_local_floor_sweep():
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, 170:] = -1
+    seen = np.ones_like(grid, np.uint8)
+    seen[:, :50] = 0
+    p = Planner(gaze_enabled=False)
+    p.traffic = lambda g, now: np.broadcast_to(abs(np.arange(200)-120)*G.res, g.shape)
+    plan = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert plan.kind == 'TRANSIT' and 0 < plan.target[0] < 1.
+    p.pedestrians = {(.6, 0.): 2.}
+    assert p.plan_next_target(grid, G, POSE, seen, 2.).kind == 'WAIT'
+
+
+def test_curb_already_within_navigation_tolerance():
+    # The far curb is beyond the short crossing range. Reissuing an accepted
+    # 15 cm approach produces a zero-motion loop instead of planning onward.
+    y, x = np.indices(G.shape)
+    traffic = abs(x-125)*G.res
+    areas = np.where(x < 125, 1, 2)
+    safe = np.ones(G.shape, bool)
+    esdf = np.ones(G.shape)
+    esdf[:, 138:146] = .25
+    args = (areas, safe, esdf, traffic)
+    step = Planner._crossing_waypoint
+    assert step(G, (.45, 0., 0.), (4., 0., 0.), 109, 100, 180, 100, *args) is None
+    assert step(G, (.4, 0., 0.), (4., 0., 0.), 108, 100, 180, 100, *args)[0] == pytest.approx(.60)
+
+
+@pytest.mark.parametrize('full_lane', [True, False])
+def test_failed_transit_is_not_reissued_until_expiry(full_lane):
+    grid = np.zeros(G.shape, np.int8)
+    seen = np.ones_like(grid, np.uint8)
+    seen[:, 160:] = 0
+    p = Planner()
+    y, x = np.indices(G.shape)
+    extent = 100 if full_lane else 18
+    p.traffic = lambda g, now: np.hypot(x-120, np.maximum(abs(y-100)-extent, 0))*G.res
+    first = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert first.kind == 'TRANSIT'
+    p.fail(first.target, 1.)
+    second = p.plan_next_target(grid, G, POSE, seen, 2.)
+    assert hypot(*np.subtract(second.target[:2], first.target[:2])) >= .45
+    assert p.plan_next_target(grid, G, POSE, seen, 92.).target == first.target
+
+
+def test_gaze_cooldown_survives_a_one_cell_shift_across_bin_boundary():
+    p = Planner()
+    grid = np.zeros(G.shape, np.int8)
+    seen = np.zeros_like(grid, np.uint8)
+    grid[130, 104] = 100  # x=0.20, one cell from the measured x=0.15
+    p.record_gaze((.15, 1.5, 0.), 1.)
+    assert p._gaze(grid, G, POSE, seen, 2.) is None
+    grid[130, 112] = 100
+    assert p._gaze(grid, G, POSE, seen, 2.)[:2] == pytest.approx((.60, 1.5))
+    grid[130, 112] = 0
+    assert p._gaze(grid, G, POSE, seen, 61.)[:2] == pytest.approx((.20, 1.5))
+
+
+@pytest.mark.parametrize('crossing', [True, False])
+def test_transit_stop_leaves_space_to_turn_after_early_arrival(crossing):
+    y, x = np.indices(G.shape)
+    traffic = abs(x-125)*G.res
+    areas = np.where(x < 125, 1, 2)
+    safe = np.ones(G.shape, bool)
+    p = Planner()
+
+    def step(clearance):
+        esdf = np.full(G.shape, clearance)
+        if crossing:
+            return p._crossing_waypoint(G, POSE, (4., 0., 0.), 100, 100, 180, 100,
+                                        areas, safe, esdf, traffic)
+        return p._detour(G, 100, 100, 120, 100, safe, esdf, np.ones(G.shape))
+
+    assert step(.30) is None
+    assert step(.36) is not None
+
+
+def test_sweep_here_when_only_the_crossing_is_busy():
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, 170:] = -1
+    seen = np.ones_like(grid, np.uint8)
+    seen[90:110, 55:70] = 0
+    p = Planner(gaze_enabled=False, target_astra_coverage=1.)
+    p.traffic = lambda g, now: np.broadcast_to(abs(np.arange(200)-120)*G.res, g.shape)
+    p.pedestrians = {(1., 0.): 2.}
+    local = p.plan_next_target(grid, G, POSE, seen, 2.)
+    assert local.kind == 'COVERAGE' and local.target[0] < 0.
+    assert p.plan_next_target(grid, G, POSE, seen, 3.).kind == 'TRANSIT'
+    p.pedestrians = {(.89, 0.): 3.}
+    assert p.plan_next_target(grid, G, POSE, seen, 3.).wait_cause == 'near'
+    p.pedestrians = {(1., 0.): 4.}
+    seen.fill(1)
+    assert p.plan_next_target(grid, G, POSE, seen, 4.).wait_cause == 'crossing'
+
+
+def test_near_curb_prices_the_approach_as_well_as_the_remaining_leg():
+    # The second stop is closer to the view, but sends us away from a straight crossing.
+    areas = np.ones(G.shape, np.int32)
+    areas[:, 140:] = 2
+    safe = np.ones(G.shape, bool)
+    traffic = np.full(G.shape, 2.)
+    traffic[100, 117] = traffic[83, 123] = .75
+    esdf = np.ones(G.shape)
+    via = Planner._crossing_waypoint(G, POSE, (2.9, 0., 0.), 100, 100, 158, 100,
+                                     areas, safe, esdf, traffic)
+    assert via[:2] == pytest.approx((.85, 0.))
+    esdf[100, 117] = .25
+    alternate = Planner._crossing_waypoint(G, POSE, (2.9, 0., 0.), 100, 100, 158, 100,
+                                           areas, safe, esdf, traffic)
+    assert alternate[:2] == pytest.approx((1.15, -.85))
+
+
+def test_escape_in_tight_corner_uses_forward_gap_without_swinging_out():
+    # At 15 cm even a stationary 45° turn sweeps the rear corner into the wall.
+    p = Planner()
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, :98] = grid[:98, :] = 100
+    step = p.escape_pose(grid, G, POSE)
+    assert step[0] > 0 and abs(step[2]) <= .35
+    grid[:, 104] = 100
+    assert p.escape_pose(grid, G, POSE) is None
+
+
+def test_gaze_uses_observation_clearance_not_just_passage_width():
+    p = Planner()
+    grid = np.zeros(G.shape, np.int8)
+    grid[130, 100] = 100
+    grid[100, 95] = 100  # 25 cm: clear for passage, too tight for a survey spin.
+    seen = np.zeros_like(grid, np.uint8)
+    assert p.plan_next_target(grid, G, POSE, seen, 1.).kind != 'GAZE'
+    grid[100, 95] = 0
+    assert p.plan_next_target(grid, G, POSE, seen, 2.).kind == 'GAZE'
+
+
+def test_busy_detour_does_not_hide_an_open_second_frontier():
+    grid = np.zeros(G.shape, np.int8)
+    grid[:, 190:] = grid[:, :12] = -1
+    seen = np.ones(G.shape, np.uint8)
+    p = Planner(gaze_enabled=False)
+    y, x = np.indices(G.shape)
+    # The right frontier needs a detour. The left can be staged independently.
+    lane = np.minimum(abs(x-75), np.hypot(x-120, np.maximum(abs(y-100)-18, 0)))*G.res
+    p.traffic = lambda g, now: lane
+    right = p.plan_next_target(grid, G, POSE, seen, 0.)
+    assert right.kind == 'TRANSIT' and right.target[0] > 0
+    dx, dy = right.target[:2]
+    s = 1.1/hypot(dx, dy)
+    p.pedestrians = {(s*dx, s*dy): 1.}
+    other = p.plan_next_target(grid, G, POSE, seen, 1.)
+    assert other.kind == 'TRANSIT' and other.target[0] < 0
+    assert not p._busy_crossing(POSE, other.target, 1.)
+    grid[:, :12] = 0
+    assert p.plan_next_target(grid, G, POSE, seen, 1.).wait_cause == 'detour'
+    assert p.plan_next_target(grid, G, POSE, seen, 2.).target == right.target

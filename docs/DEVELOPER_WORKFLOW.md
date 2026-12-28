@@ -1,6 +1,6 @@
 # 开发、仿真与 8080 自救
 
-建图与导航从 [main](../README.md) 开始。**现在可以做离线回归和隔离仿真；[综合场景尚未通过](HISTORY.md#trials)，不能据此上车试跑。** 下面的 OS 安装和车端操作只给具备相应权限的维护者。使用网页和运行检查都不需要 Agent。
+建图与导航从 [main](../README.md) 开始。**可以做离线回归和隔离仿真。[四档同图建图、五点、急停与清场已有整轮通过记录](mapping_trials.md#m4-run)，仍有失败反例，实车运动未放行。** 下面的 OS 安装和车端操作只给具备相应权限的维护者。使用网页和运行检查都不需要 Agent。
 
 <a id="setup"></a>
 ## 1. 在空环境确认拿对了代码
@@ -38,7 +38,9 @@ git status --short -- web/frontend/dist
 <a id="simulation"></a>
 ## 2. 同一份源码跑 Gazebo Fortress
 
-使用安装了 Fortress 的 Humble 主机。按需安装 `ros-humble-ros-gz`、`ros-humble-navigation2`、`ros-humble-nav2-bringup`、`ros-humble-nav2-collision-monitor`、`ros-humble-spatio-temporal-voxel-layer`。确认 `ign gazebo --versions` 为 Fortress 6.x。WSL2 用 Ogre 1。下面在已激活上节环境的**仓库根目录**执行，新建仅供本次仿真的工作区；下次可重新指定已有的同源码工作区。
+使用安装了 Fortress 的 Humble 主机。先执行 `source /opt/ros/humble/setup.bash`，再用 `ros2 pkg xml rclcpp_components | grep '<version>'` 确认仿真环境为 **16.0.22 或更新的 Humble 修订版**（本轮 16.0.23）。16.0.21 有[已知 isolated 退出死锁](https://github.com/ros2/rclcpp/pull/3282)。经授权可在仿真机更新 `ros-humble-rclcpp-components`。仅升级还可能在析构时卸载行为插件过早；[仿真 launch](../sim/launch/sim_stack.launch.py) 只让 Nav2 容器保持三个系统插件加载至退出。不要给整个终端设置 LD_PRELOAD。
+
+按需安装 `ros-humble-ros-gz`、`ros-humble-navigation2`、`ros-humble-nav2-bringup`、`ros-humble-nav2-collision-monitor`、`ros-humble-spatio-temporal-voxel-layer`。确认 `ign gazebo --versions` 为 Fortress 6.x。WSL2 用 Ogre 1。下面在已激活上节环境的**仓库根目录**执行，新建仅供本次仿真的工作区；下次可重新指定已有的同源码工作区。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -48,14 +50,32 @@ repo="$PWD"
     --cmake-args -DCMAKE_BUILD_TYPE=Release) || exit 1
 source "$SIM_WS/install/setup.bash"
 export ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=78 IGN_IP=127.0.0.1
+ros2 pkg executables wheeltec_explore  # 应有 explorer_node 和 traffic_map
 export SIM_MAP_DIR="$SIM_WS/maps"
 echo "SIM_WS=$SIM_WS"
 bash sim/run_sim_ui.sh tier1_thin_legs false
 ```
 
+从只含 `explorer_node` 的旧工作区升级时，即使使用 `--symlink-install`，也要重新构建 `wheeltec_explore` 并加载新的 `install/setup.bash`。否则建图能启动，切到定位却没有 `traffic_map` 可执行文件。
+
 `SIM_MAP_DIR` 默认在临时目录；要长期留图，请指定自己的独立持久目录。打开 [http://localhost:8080](http://localhost:8080)，先看整备自检，再按[主页](../README.md)走建图、保存、重载、点选。切模式会重启栈；不要在保存中切换。结束用当前前台终端 Ctrl+C，查清本次进程是否退出。交互入口默认相机俯仰误差 0°、建图预算 300 s；`SIM_PITCH_ERR=1.5` 可做偏差诊断，不能冒充 M4。
 
 在仿真网页可用「开启相机画面」检查预览；「手动遥控」切换低速挡 (0.25) 和高速挡 (0.45)，W/A/S/D 控制，空格键切换急停。切回自动建图前先松开按键并确认停稳。用「导出飞行记录快照」保留现场。
+
+**有路为什么不过去？** 建图时开「净空」，红色表示离已知障碍太近，黄色可通行但不够停下来观察。默认通行 / 观察阈值 22 / 32 cm，窄门 16 / 32 cm，脱困放宽 13 / 20 cm。绕行和过街中转点另需 36 cm 转身空间。候选格是距离、净空、访问记录和行人条件初筛后的格子数，不是可达前沿数。未着色仍可能被视线、未知区、动态障碍或 Nav2 代价阻挡。这不是 Nav2 膨胀层的截图。建图全局膨胀半径 36 cm 表示路径代价影响范围，不是硬禁行距离，切换显示不改参数。
+
+若仍有前沿但无观察点，看 `no viewpoint`；等待时查 `wait_cause`。定位中断先看 TF 时差。失败与脱困会自动保存飞行记录；按[失败纠正](failure_learning.md)标注并留出整个场景评估。要区分轮滑与时戳偏差，使用[同窗激光对齐](slip.md)。
+
+定位时若没有全局路径，先用 `ros2 topic info -v /explore/navigation_map` 查发布者是否为 `traffic_map`。建图时发布者是 `explorer_node`。怀疑雷达没进 Nav2 时，在同一仿真域读取生效参数，不要只看话题有订阅：
+
+```bash
+for name in local_costmap global_costmap; do
+  ros2 param get "/$name/$name" obstacle_layer.scan.max_obstacle_height  # 1.8 m
+  ros2 param get "/$name/$name" static_layer.map_topic
+done
+```
+
+局部静态层应读 `/map`，全局静态层应读 `/explore/navigation_map`。通道历史只影响全局绕行，不保存到地图。实车若要使用新版本，需由维护者另行获准后按下文重新构建，不能只复制 YAML。
 
 **不要同时跑网页和验收脚本。** 使用空闲本机 ROS 域；M1、M2 固定域 77，M3 默认 78，M4 固定 79。每条命令单独判断结果，失败时保留首行目录和日志。可按档单独重放，例如 `python3 sim/eval/verify_explore_m3.py 3`。
 
@@ -69,6 +89,22 @@ python3 sim/eval/verify_e2e_m4.py            # 重新跑第四档、冷启动原
 记录提交、环境版本、档位、出生点、种子、噪声、时间源、停止原因、样本量和四个地图文件。保留 `trajectory.npy`、`launch.log` 和实际产生的 `localization.log`、`bridge.log`、`stage2.npy`。按[原门槛](../ARCHITECTURE.md#gates)分开判定：传感器、建图质量、五点导航、急停和清场。父进程正常退出不抵消子进程崩溃或强杀。出现 `CRITICAL FAILURE: SERVER` 先查该节点心跳和生命周期日志，再分析选点循环。
 
 **遇到足迹重叠**，先看 `overlap` 行。M2 第二档到达评分步骤时会打印 `trajectory` 文件路径，M3 用 `trajectory.npy`，M4 重载后用 `stage2.npy`。每行位姿为世界坐标 x、y（m）、航向（rad）和仿真时间（s）；M2 时间来自最近的 `/clock`，M3 / M4 优先用位姿时间戳。每条日志给出同一物体的连续样本段和从 0 开始的闭区间下标；同一帧碰到两个物体，逐物体打印两行，评分仍计一个样本。回看原始位姿与当时的动作，分开检查转弯、原地旋转和倒车。不要把帧数当事故数，或用最终地图替代当时的局部代价地图。
+
+<a id="visual-slam"></a>
+### 可选：在隔离仿真中开启视觉融合与 RGB-D SLAM
+
+默认关闭。在上面的 Humble 仿真环境中补装依赖，**用第二条命令替换原网页启动行**，不要同时启动两套栈。
+
+```bash
+sudo apt-get install -y ros-humble-rtabmap-odom ros-humble-rtabmap-slam
+WHEELTEC_VISUAL_SLAM=true bash sim/run_sim_ui.sh tier1_thin_legs false
+```
+
+直接调用 [sim_stack.launch.py](../sim/launch/sim_stack.launch.py) 时可改用 `visual_slam:=true`。主栈启动时才会给原 EKF 加入视觉速度。单独运行 [visual_slam.launch.py](../robot/launch/visual_slam.launch.py) 只启动视觉节点，不会改变已运行的 EKF。
+
+在同一仿真域检查 `ros2 param get /ekf_filter_node odom1`，应为 `/vision/vo`。再看 `/vision/vo` 是否持续出帧、`/odom_combined` 是否更新。重访场景时看 `/vision/info` 的 `loop_closure_id`，非零表示 RTAB-Map 报告回环；仅有 `/vision/map` 不能证明回环发生。视觉图默认只在内存中，网页仍保存原导航图。
+
+Astra 离线数据另需 `ros-humble-image-proc` 和 `ros-humble-depth-image-proc` 做校正与配准。实车在[标定和同步核验](slip.md#vision)前保持关闭。
 
 ## 3. 8080 拒绝连接：先定位哪一层断了
 

@@ -204,7 +204,10 @@ struct Parallax {
 
 struct Evidence {
   int hits = 0, free = 0, last_hit = 0, last_free = 0;
-  void hit(int frame) {
+  void hit(int frame, int carve) {
+    // Once cleared, a new obstacle needs independent confirmation again.
+    if (free >= carve)
+      hits = 0;
     if (last_hit != frame)
       ++hits;
     last_hit = frame;
