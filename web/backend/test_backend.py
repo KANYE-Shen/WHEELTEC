@@ -596,15 +596,28 @@ def test_localization_hides_late_paths_during_cancel_and_after_resend(tmp_path):
     assert not json.loads(b.telemetry_json())['plan']
 
 
-def test_report_controller_prediction_only_for_the_blocked_path(tmp_path):
+@pytest.mark.parametrize('error, label', [
+    ('RegulatedPurePursuitController detected collision ahead!', '碰撞'),
+    ("Unable to transform robot pose into global plan's frame", 'TF'),
+])
+def test_report_controller_failure_only_for_the_blocked_path(tmp_path, error, label):
     b = app_bridge('localization', tmp_path)
     b.ros.command('goal', dict(x=.2, y=0., yaw=0.))
     RosBridge.on_plan(b.ros, path_at(10))
-    RosBridge.on_rosout(b.ros, Log(name='controller_server', level=40,
-                        msg='RegulatedPurePursuitController detected collision ahead!'))
-    assert '碰撞' in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+    RosBridge.on_rosout(b.ros, Log(name='controller_server', level=40, msg=error))
+    assert label in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
     RosBridge.on_plan(b.ros, path_at(12))
-    assert '碰撞' not in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+    assert label not in json.loads(b.telemetry_json())['diagnostics']['blocked_reason']
+
+
+@pytest.mark.parametrize('action, label', [('follow_path', '跟踪'), ('compute_path_to_pose', '规划')])
+def test_log_delayed_action_reply_as_distinct_from_tf_and_collision(tmp_path, action, label):
+    b = app_bridge('mapping', tmp_path)
+    error = 'Timed out while waiting for action server to acknowledge goal request for ' + action
+    RosBridge.on_rosout(b.ros, Log(name='bt_navigator_navigate_to_pose_rclcpp_node', level=30, msg=error))
+    assert label in b.logs[-1]['msg'] and '应答超时' in b.logs[-1]['msg']
+    entry = b.recorder.samples[-1][1]
+    assert entry['event'] == 'action_ack_timeout' and entry['detail'] == error
 
 
 def test_plan_without_recent_command_does_not_imply_motion(tmp_path):

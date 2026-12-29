@@ -74,10 +74,13 @@ SURFACE_WARNINGS = {
     'floor_ok': '',
 }
 ROSOUT_NODES = {'planner_server', 'controller_server', 'bt_navigator', 'collision_monitor',
+                'bt_navigator_navigate_to_pose_rclcpp_node',
                 'behavior_server', 'explorer_node', 'motion_gated_slam', 'astra_filter', 'map_fuser'}
 NAV_WARNINGS = (
-    (('extrapolation into the future', 'unable to transform robot pose into global plan'),
-     '导航缺少对应时刻的坐标变换（TF），请检查定位更新与传感器时间戳'),
+    (('extrapolation into the future',), '导航缺少对应时刻的坐标变换（TF），请检查定位更新与传感器时间戳'),
+    (('unable to transform robot pose into global plan',), '定位变换（TF）不可用，已中止路径跟踪'),
+    (('acknowledge goal request for compute_path_to_pose',), '路径规划请求应答超时'),
+    (('acknowledge goal request for follow_path',), '路径跟踪请求应答超时'),
     (('starting point in lethal space',), '规划起点落在不可通行区，请核对定位与代价地图'),
     (('detected collision ahead',), '路径跟踪预测到碰撞，已中止当前跟踪'),
     (('collision ahead - exiting spin',), '原地转向预测到碰撞，已中止旋转'),
@@ -115,7 +118,7 @@ class Bridge:
         self.explore = {}
         self.plan = []
         self.plan_stamp = None
-        self.plan_blocked = False
+        self.plan_block_reason = ''
         self.last_cmd_rx = -math.inf
         self.estop = False
         self.logs = deque(maxlen=80)
@@ -367,8 +370,8 @@ class Bridge:
         elif self.mode == 'mapping' and self._translation_target() and self.explore.get('nav_started', 0) is None:
             d['blocked_reason'] = '正在取消当前导航'
         elif self._active_plan() and not (d['cmd_vx'] or d['cmd_wz']):
-            if self.plan_blocked:
-                d['blocked_reason'] = '局部控制器预测到碰撞，已中止跟踪这条路径'
+            if self.plan_block_reason:
+                d['blocked_reason'] = self.plan_block_reason
             else:
                 d['blocked_reason'] = ('已有路径，暂无新速度指令' if d['cmd_vx'] is None
                                        else '已有路径，当前速度指令为零')
@@ -807,12 +810,15 @@ class RosBridge(Node):
         for phrases, translation in NAV_WARNINGS:
             if any(phrase in text for phrase in phrases):
                 self.bridge.add_log('warn', '导航', translation)
+                if node == 'controller_server' and ('detected collision ahead' in text or
+                                                    'unable to transform robot pose into global plan' in text):
+                    self.bridge.plan_block_reason = translation
                 if 'collision ahead' in text:
-                    if node == 'controller_server' and 'detected collision ahead' in text:
-                        self.bridge.plan_blocked = True
                     self.bridge.record(self.bridge.telemetry.get('pose'), event='collision_prediction', detail=msg.msg[:360])
                 elif 'transform' in text or 'extrapolation' in text:
                     self.bridge.record(self.bridge.telemetry.get('pose'), event='tf_error', detail=msg.msg[:360])
+                elif 'acknowledge goal request' in text:
+                    self.bridge.record(self.bridge.telemetry.get('pose'), event='action_ack_timeout', detail=msg.msg[:360])
                 return
 
     def on_persons(self, msg):
@@ -848,7 +854,7 @@ class RosBridge(Node):
         with b.lock:
             if b.plan and stamp < b.plan_stamp:
                 return
-            b.plan_stamp, b.plan_blocked = stamp, False
+            b.plan_stamp, b.plan_block_reason = stamp, ''
             b.plan = [[p.pose.position.x, p.pose.position.y] for p in poses]
 
     def tick(self):

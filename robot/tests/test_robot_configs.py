@@ -144,6 +144,15 @@ def test_slam_motion_gate_and_localization_contract():
         assert '--require-posegraph' in (folder/f'run_{folder.name}_ui.sh').read_text()
 
 
+def test_rdk_mapping_ack_wait_does_not_extend_tf_or_goal_timeouts():
+    nav, mapping = config('nav2'), config('explore')
+    assert params(mapping, 'bt_navigator')['default_server_timeout'] == 80  # ms
+    assert 'default_server_timeout' not in params(nav, 'bt_navigator')
+    assert params(nav, 'controller_server')['FollowPath']['transform_tolerance'] == .4
+    explorer = params(mapping, 'explorer_node')
+    assert (explorer['no_progress_timeout_s'], explorer['goal_timeout_s']) == (8., 30.)
+
+
 @pytest.mark.parametrize('mode', ['mapping', 'localization'])
 def test_launch_structure_without_hardware(mode):
     from launch import LaunchContext

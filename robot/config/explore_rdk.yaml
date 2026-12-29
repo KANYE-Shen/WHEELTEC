@@ -19,6 +19,13 @@ explorer_node:
     map_saver_service: /map_saver_server/save_map
     serialize_service: /slam_toolbox/serialize_pose_graph
 
+bt_navigator:
+  ros__parameters:
+    use_sim_time: false
+    # Allow a 15 Hz controller cycle plus a 10 ms BT tick for action replies.
+    # Milliseconds, not the controller's TF tolerance or a motion timeout.
+    default_server_timeout: 80
+
 local_costmap:
   local_costmap:
     ros__parameters:
