@@ -125,6 +125,7 @@ def test_slam_motion_gate_and_localization_contract():
         assert slam['minimum_travel_distance'] == 0.
         assert slam['stationary_keyframe_distance'] == .03 and slam['minimum_travel_heading'] == .1
         assert slam['scan_queue_size'] == 3
+        assert slam['transform_timeout'] == .25
         # Lab: avoid jumping across a whole repeated furniture bay on closure.
         assert slam.get('do_loop_closing', True)
         assert slam['loop_search_space_dimension'] == 2.0
