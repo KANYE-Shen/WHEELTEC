@@ -254,7 +254,7 @@ class Planner:
             return None
         return cv2.distanceTransform(1-tracks, cv2.DIST_L2, 5)*g.res
 
-    def projected_traffic(self, g, traffic, now):
+    def projected_cost(self, g, traffic, now, yield_horizon):
         """Short forward sweep on confirmed lanes only. Never extend the history."""
         recent = np.array([(*p, now-t) for p, t in self.pedestrians.items() if 0 <= now-t < .6])
         if not recent.size:
@@ -281,9 +281,19 @@ class Planner:
         # Stop at the first gap; never project through a break onto a different lane.
         supported[supported] &= traffic[v[supported], u[supported]] < .16
         supported = np.logical_and.accumulate(supported, axis=0)
-        clear = np.ones(g.shape, np.uint8)
-        clear[v[supported], u[supported]] = 0
-        return cv2.distanceTransform(clear, cv2.DIST_L2, 5)*g.res
+
+        def distance(mask):
+            clear = np.ones(g.shape, np.uint8)
+            clear[v[mask], u[mask]] = 0
+            return cv2.distanceTransform(clear, cv2.DIST_L2, 5)*g.res
+
+        cost = np.clip((.78-distance(supported))*300, 0, 98)
+        if yield_horizon:
+            # The wide, long-range detour band must not stop a robot already
+            # exiting a crossing. Only the imminent body reaches local cost 99.
+            imminent = supported & (horizon[:, None] <= current[moving, 2]+yield_horizon)
+            cost[distance(imminent) <= .24] = 99
+        return cost
 
     def fail(self, target, now):
         x, y = target[:2]

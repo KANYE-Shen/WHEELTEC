@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from slam_toolbox.srv import SerializePoseGraph
 
-from wheeltec_explore.explorer_node import Explorer
+from wheeltec_explore.explorer_node import Explorer, TrafficMap
 from wheeltec_explore.esdf_planner import Planner
 
 
@@ -392,6 +392,37 @@ def test_swept_route_cost_follows_current_motion_not_shuttle_history(node, direc
     node.now.return_value = 10.5
     node.publish_routes()
     assert row()[ahead] == row()[behind] == 80
+
+
+def test_cold_reload_only_yields_inside_the_live_body_not_its_detour_band():
+    n = TrafficMap.__new__(TrafficMap)
+    n.now, n.routes, n.planner = Mock(return_value=10.), Mock(), Planner()
+    n.planner.pedestrians = {(i/10, 0.): 5. for i in range(-12, 13)}
+    n.planner.pedestrians[-.4, 0.] = 9.5
+    n.planner.pedestrians[0., 0.] = 10.
+    msg = OccupancyGrid()
+    msg.info.width, msg.info.height, msg.info.resolution = 101, 21, .05
+    msg.info.origin.position.x, msg.info.origin.position.y = -2.525, -.525
+    msg.info.origin.orientation.w = 1.
+    msg.data = [0] * (101 * 21)
+    msg.data[10*101+65], msg.data[10*101+66] = -1, 100
+    n.on_map(msg)
+
+    def field():
+        return np.asarray(n.routes.publish.call_args.args[0].data).reshape(21, 101)
+
+    assert list(field()[10, 65:67]) == [-1, 100]
+    assert field()[10, 30] == 80  # Same lane, walking away.
+    assert field()[14, 60] == 99 and field()[16, 60] == 98  # 20 vs 30 cm to sweep.
+    # A person 1 m upstream at 0.8 m/s influences the route, but should
+    # not trap a robot that is already leaving the crossing.
+    assert field()[10, 70] == 98
+    n.now.return_value = 10.5
+    n.refresh()
+    assert field()[14, 70] == 80
+    n.now.return_value = 111.
+    n.refresh()
+    np.testing.assert_array_equal(field().ravel(), msg.data)
 
 
 def test_scan_keeps_measurement_time_for_live_clearance(node):

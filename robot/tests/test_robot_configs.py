@@ -333,12 +333,21 @@ def test_align_before_tracking_a_tight_bend(folder, tag, stage):
     assert follow['use_collision_detection']
 
 
-def test_cold_reload_uses_soft_routes_only_in_global_planner():
+def test_cold_reload_keeps_lane_history_soft_but_yields_to_live_crossings():
     for loc in (config('nav2_localize'), yaml.safe_load((SIM/'nav2_localize_v2.yaml').read_text())):
         global_map = params(loc, 'global_costmap')
         assert global_map['static_layer']['map_topic'] == '/explore/navigation_map'
         assert not global_map['trinary_costmap'] and global_map['lethal_cost_threshold'] == 100
-        assert params(loc, 'local_costmap')['static_layer']['map_topic'] == '/map'
+        local = params(loc, 'local_costmap')
+        assert local['static_layer']['map_topic'] == '/map'
+        # At the failed crossing the local arc was clear while the current
+        # sweep was already on it. History and detour bands must not stop it.
+        assert 'crossings' in local['plugins']
+        assert local['crossings']['plugin'] == 'nav2_costmap_2d::StaticLayer'
+        assert local['crossings']['map_topic'] == global_map['static_layer']['map_topic']
+        assert local['crossings']['map_subscribe_transient_local']
+        assert local['use_maximum'] and local['trinary_costmap']
+        assert local['lethal_cost_threshold'] == 99
 
 
 @pytest.mark.parametrize('path', [CFG/'nav2_rdk.yaml', SIM/'nav2_v2.yaml'])

@@ -39,6 +39,7 @@ class RouteMap(Node):
     "Common input to Nav2's global planner. Never modify the saved map."
     planner = map_msg = None
     recovery_level = 0
+    yield_horizon = 0.  # During mapping Explorer owns the yield decision.
 
     def __init__(self, name):
         super().__init__(name)
@@ -82,10 +83,9 @@ class RouteMap(Node):
             msg = OccupancyGrid(header=msg.header, info=msg.info, data=msg.data[:])
             routes = np.frombuffer(msg.data, np.int8).reshape(self.g.shape)
             cost = np.clip((STOP_CLEARANCE-traffic)*350, 0, 80)
-            sweep = self.planner.projected_traffic(self.g, traffic, now)
-            if sweep is not None:
-                # The moving segment can outweigh an empty lane, never reach lethal (100).
-                cost = np.maximum(cost, np.clip((.78-sweep)*300, 0, 98))
+            moving = self.planner.projected_cost(self.g, traffic, now, self.yield_horizon)
+            if moving is not None:
+                cost = np.maximum(cost, moving)
             lane = (cost > 0) & (routes >= 0) & (routes < 50)
             if self.recovery_level and (pose := self.pose()):
                 # Relax only the synthetic traffic cost, never the underlying map.
@@ -106,6 +106,9 @@ class RouteMap(Node):
 
 class TrafficMap(RouteMap):
     "Cold reload: map_server publishes once, while pedestrian routes change."
+
+    # One route refresh + one local costmap tick + one laser scan (seconds).
+    yield_horizon = .5 + .2 + .1
 
     def __init__(self):
         super().__init__('traffic_map')

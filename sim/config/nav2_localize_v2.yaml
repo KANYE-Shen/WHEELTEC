@@ -4,10 +4,19 @@ local_costmap:
     ros__parameters:
       # Cover 4 cm ankle-to-shoulder overhang of walking humans beyond 2D LiDAR leg returns.
       footprint_padding: 0.075
-      plugins: [static_layer, obstacle_layer, stvl_layer, inflation_layer]
+      # Only the live pedestrian body (99) triggers a local yield. Combine
+      # by maximum to retain /map; history and detour costs stay global.
+      trinary_costmap: true
+      lethal_cost_threshold: 99
+      use_maximum: true
+      plugins: [static_layer, crossings, obstacle_layer, stvl_layer, inflation_layer]
       static_layer:
         plugin: nav2_costmap_2d::StaticLayer
         map_topic: /map
+        map_subscribe_transient_local: true
+      crossings:
+        plugin: nav2_costmap_2d::StaticLayer
+        map_topic: /explore/navigation_map
         map_subscribe_transient_local: true
       stvl_layer:
         # Static map already holds mapped low clutter; shorter decay clears walking human trails faster.
