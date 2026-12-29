@@ -77,7 +77,7 @@ def test_frames_motion_and_safety_chain():
     ekf = params(config('ekf'), 'ekf_filter_node')
     assert (ekf['frequency'], ekf['odom_frame'], ekf['base_link_frame']) == (
         30., 'odom_combined', 'base_footprint')
-    assert (ekf['odom0'], ekf['imu0']) == ('/odom', '/imu/data_raw')
+    assert (ekf['odom0'], ekf['imu0']) == ('/odom', '/imu/stationary_corrected')
     assert np.flatnonzero(ekf['odom0_config']).tolist() == [6, 7]
     assert np.flatnonzero(ekf['imu0_config']).tolist() == [5, 11]
     for name, mode in [('slam', 'mapping'), ('slam_localize', 'localization')]:
@@ -169,6 +169,7 @@ def test_launch_structure_without_hardware(mode):
                for component in call.kwargs['composable_node_descriptions']}
     assert {'nav2_controller::ControllerServer', 'wheeltec_fusion::DynamicMaskNode',
             'wheeltec_fusion::AstraObstacleFilterNode'} <= plugins
+    assert 'wheeltec_fusion::StationaryImuNode' not in plugins
     mapping = mode == 'mapping'
     assert ('explorer_node' in executables) == mapping
     assert ('traffic_map' in executables) != mapping
@@ -176,6 +177,27 @@ def test_launch_structure_without_hardware(mode):
     assert ('wheeltec_fusion::PoseGraphMapFuserNode' in plugins) == mapping
     assert ('localization_slam_toolbox_node' in executables) != mapping
     assert ('nav2_map_server::MapServer' in plugins) != mapping
+
+
+@pytest.mark.parametrize('mode', ['mapping', 'localization'])
+def test_hardware_imu_correction_feeds_the_only_ekf(mode):
+    from launch import LaunchContext
+    from launch.utilities import perform_substitutions
+    from launch_ros.actions import ComposableNodeContainer, Node
+
+    launch = load_module(ROBOT / 'launch/robot_stack.launch.py')
+    ctx = LaunchContext()
+    ctx.launch_configurations.update(mode=mode, map_file='/tmp/demo', enable_hardware='true',
+                                     enable_bpu='false', explore_autostart='false')
+    with (patch.object(launch, '_has_pkg', return_value=True),
+          patch.object(launch, 'get_package_share_directory', return_value='/opt/mock'),
+          patch.object(launch, 'ComposableNodeContainer', wraps=ComposableNodeContainer) as containers):
+        actions = launch.stack(ctx)
+    assert sum(isinstance(n, Node) and n.node_executable == 'ekf_node' for n in actions) == 1
+    owners = [call.kwargs['name'] for call in containers.call_args_list
+              for component in call.kwargs['composable_node_descriptions']
+              if perform_substitutions(ctx, component.node_plugin) == 'wheeltec_fusion::StationaryImuNode']
+    assert owners == ['perception_container']
 
 
 @pytest.mark.parametrize('name', ['twist_mux', 'collision_monitor'])
@@ -382,7 +404,8 @@ def test_visual_velocity_opt_in_on_the_existing_filter(enabled):
                 if c.kwargs.get('executable') == 'ekf_node']
         assert ekf[0] == str(cfg)
         base = params(yaml.safe_load(cfg.read_text()), 'ekf_filter_node')
-        assert 'odom1' not in base and base['imu0'] == '/imu/data_raw'
+        assert 'odom1' not in base
+        assert base['imu0'] == ('/imu/stationary_corrected' if cfg.parent == CFG else '/imu/data_raw')
         if enabled:
             assert ekf[1] == {'odom1': '/vision/vo'}
             assert np.flatnonzero(base['odom1_config']).tolist() == [6, 7]

@@ -143,6 +143,8 @@ def stack(context):
         actions.append(ExecuteProcess(cmd=['python3', str(SCRIPTS / 'bpu_person_bridge.py')], output='screen'))
 
     filters = ['DynamicMaskNode', 'AstraObstacleFilterNode']
+    if hw:
+        filters.insert(0, 'StationaryImuNode')
     if not localize:
         filters.append('PoseGraphMapFuserNode')
     perception = ComposableNodeContainer(

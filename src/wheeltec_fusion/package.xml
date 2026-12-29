@@ -2,12 +2,13 @@
 <package format="3">
   <name>wheeltec_fusion</name>
   <version>0.1.0</version>
-  <description>Static and live Astra obstacle layers for mini_4wd.</description>
+  <description>Astra obstacle layers and stationary IMU correction for mini_4wd.</description>
   <maintainer email="189834982+KANYE-Shen@users.noreply.github.com">Kanye Shen</maintainer>
   <license>LicenseRef-Proprietary</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
+  <depend>geometry_msgs</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>

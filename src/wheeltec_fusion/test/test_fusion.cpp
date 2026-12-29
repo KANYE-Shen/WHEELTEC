@@ -1,6 +1,90 @@
 #include <gtest/gtest.h>
 #include "fusion.hpp"
+#include "stationary_imu.hpp"
 using namespace wheeltec_fusion;
+
+namespace {
+using Twist = geometry_msgs::msg::Twist;
+using Imu = sensor_msgs::msg::Imu;
+
+Imu sample(double yaw, double wz = -.004) {
+  Imu msg;
+  msg.header.frame_id = "gyro_link";
+  msg.header.stamp.sec = 324;
+  msg.header.stamp.nanosec = 789;
+  tf2::Quaternion q;
+  q.setRPY(.12, -.07, yaw);
+  msg.orientation = tf2::toMsg(q);
+  msg.angular_velocity.x = -.002;
+  msg.angular_velocity.z = wz;
+  msg.orientation_covariance[8] = 1e-6;
+  msg.angular_velocity_covariance[8] = 1e-6;
+  return msg;
+}
+
+Imu parked(StationaryImu &filter, int i, double yaw) {
+  const double t = 1. + i * .05;
+  filter.wheel(t - .002, Twist{});
+  auto msg = sample(yaw);
+  filter.correct(t, msg);
+  return msg;
+}
+} // namespace
+
+TEST(StationaryImu, StopsParkedDriftAcrossWrapAndResumesFromHeldHeading) {
+  StationaryImu filter;
+  const double start = -M_PI + .03;
+  Imu held;
+  for (int i = 0; i <= 600; ++i) {
+    held = parked(filter, i, start - .0002*i);
+    EXPECT_DOUBLE_EQ(held.angular_velocity.z, i < 10 ? -.004 : 0.);
+  }
+  const double anchor = tf2::getYaw(held.orientation);
+  EXPECT_NEAR(anchor, start - 9*.0002, 1e-10);
+  tf2::Quaternion q;
+  tf2::fromMsg(held.orientation, q);
+  double roll, pitch, yaw;
+  tf2::Matrix3x3(q).getRPY(roll, pitch, yaw);
+  EXPECT_NEAR(roll, .12, 1e-12);
+  EXPECT_NEAR(pitch, -.07, 1e-12);
+  EXPECT_EQ(held.header, sample(0).header);
+  EXPECT_EQ(held.orientation_covariance, sample(0).orientation_covariance);
+  EXPECT_EQ(held.angular_velocity_covariance, sample(0).angular_velocity_covariance);
+  EXPECT_DOUBLE_EQ(held.angular_velocity.x, -.002);
+
+  Twist wheels;
+  wheels.angular.z = .006;  // Slow in-place rotation, wheel rate differs from gyro.
+  filter.wheel(31.049, wheels);
+  auto moving = sample(start - .12 + .00025, .005);
+  filter.correct(31.05, moving);
+  EXPECT_NEAR(tf2::getYaw(moving.orientation), anchor + .00025, 1e-10);
+  EXPECT_DOUBLE_EQ(moving.angular_velocity.z, .005);
+}
+
+TEST(StationaryImu, ReleasesForMotionAndStaleOrDisorderedMeasurements) {
+  StationaryImu parked_filter;
+  for (int i = 0; i <= 20; ++i)
+    parked(parked_filter, i, -.0002*i);
+  const auto check = [&](double wheel_stamp, double imu_stamp, double vx, double wz) {
+    auto filter = parked_filter;
+    Twist wheels;
+    wheels.linear.x = vx;
+    if (wheel_stamp > 0)
+      filter.wheel(wheel_stamp, wheels);
+    auto msg = sample(-.004 + wz*.05, wz);
+    filter.correct(imu_stamp, msg);
+    EXPECT_DOUBLE_EQ(msg.angular_velocity.z, wz);
+    EXPECT_NEAR(tf2::getYaw(msg.orientation), -.0018 + wz*.05, 1e-10);
+  };
+  check(2.049, 2.05, -.01, -.004);  // Reverse.
+  check(2.049, 2.05, 0., .05);      // External rotation, wheels still.
+  check(0., 2.05, 0., -.004);       // Missing wheel packet.
+  check(0., 2.01, 0., -.004);       // Don't reuse the previous wheel during a burst.
+  check(2.1, 2.05, 0., -.004);      // Future wheel packet.
+  check(1.997, 2.01, 0., -.004);    // Wheel time regressed.
+  check(1.999, 2., 0., -.004);      // Duplicate IMU time.
+  check(2.349, 2.35, 0., -.004);    // Both resumed after a capture gap.
+}
 
 TEST(Ground, RejectsTiltedFloorWithOutliers) {
   for (float tilt : {1.5f, 3.f}) {
