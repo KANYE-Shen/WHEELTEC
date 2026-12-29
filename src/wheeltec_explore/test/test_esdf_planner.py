@@ -738,14 +738,18 @@ def test_gaze_uses_observation_clearance_not_just_passage_width():
     assert p.plan_next_target(grid, G, POSE, seen, 2.).kind == 'GAZE'
 
 
-def test_busy_detour_does_not_hide_an_open_second_frontier():
+@pytest.mark.parametrize('second_across_lane', [False, True])
+def test_busy_detour_does_not_hide_an_open_second_frontier(second_across_lane):
     grid = np.zeros(G.shape, np.int8)
-    grid[:, 190:] = grid[:, :12] = -1
+    grid[:, 190 if second_across_lane else 170:] = grid[:, :12] = -1
     seen = np.ones(G.shape, np.uint8)
     p = Planner(gaze_enabled=False)
     y, x = np.indices(G.shape)
-    # The right frontier needs a detour. The left can be staged independently.
-    lane = np.minimum(abs(x-75), np.hypot(x-120, np.maximum(abs(y-100)-18, 0)))*G.res
+    # The right frontier needs a detour. The left is independent, even when
+    # both are in the same connected component around the end of the lane.
+    lane = np.hypot(x-120, np.maximum(abs(y-100)-18, 0))*G.res
+    if second_across_lane:
+        lane = np.minimum(abs(x-75)*G.res, lane)
     p.traffic = lambda g, now: lane
     right = p.plan_next_target(grid, G, POSE, seen, 0.)
     assert right.kind == 'TRANSIT' and right.target[0] > 0
@@ -753,8 +757,12 @@ def test_busy_detour_does_not_hide_an_open_second_frontier():
     s = 1.1/hypot(dx, dy)
     p.pedestrians = {(s*dx, s*dy): 1.}
     other = p.plan_next_target(grid, G, POSE, seen, 1.)
-    assert other.kind == 'TRANSIT' and other.target[0] < 0
+    assert other.kind == ('TRANSIT' if second_across_lane else 'FRONTIER')
+    assert other.target[0] < 0
     assert not p._busy_crossing(POSE, other.target, 1.)
+    p.pedestrians[-1.1, 0.] = 1.
+    assert p.plan_next_target(grid, G, POSE, seen, 1.).kind == 'WAIT'
+    assert p.plan_next_target(grid, G, POSE, seen, 2.).target == right.target
     grid[:, :12] = 0
     assert p.plan_next_target(grid, G, POSE, seen, 1.).wait_cause == 'detour'
     assert p.plan_next_target(grid, G, POSE, seen, 2.).target == right.target

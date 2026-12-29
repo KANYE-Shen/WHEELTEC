@@ -527,21 +527,24 @@ class Planner:
         tasks = [('FRONTIER', fronts, .65, 1.8)]
         if ratio < self.threshold:
             tasks.append(('COVERAGE', gaps, 1., 2.2))
-        sides = (False, True) if crossing.any() else (False,)
         wait_cause = 'deferred' if self.deferred else ''
         for kind, clusters, near, far in tasks:
-            choices = []
-            for cross in sides:
-                choice = self._view(kind, clusters, near, far, crossing == cross,
-                                    g, rows, cols, merit, esdf, grid)
-                if choice:
-                    choices.append(choice)
-            if kind == 'FRONTIER' and len(choices) == 2:
-                # Crossing can cost two stops. Prefer this side for comparable
-                # openings, but never let a slit block a broad view.
-                here, across = choices[0][2], choices[1][2]
-                if across >= BROAD_VIEW and (here < BROAD_VIEW or across//STOP_AREA > here//STOP_AREA+2):
-                    choices.reverse()
+            # A single connected area can have several independent approaches.
+            # Keep its other broad openings until the best approach clears the
+            # live-person check. Do not try a succession of different crossings.
+            args = g, rows, cols, merit, esdf, grid
+            local_views = self._views(kind, clusters, near, far, ~crossing, *args)
+            choices = [view for rank, view in enumerate(local_views) if not rank or view[2] >= BROAD_VIEW]
+            if crossing.any():
+                across = self._view(kind, clusters, near, far, crossing, *args)
+                if across:
+                    # Two curb stops are worth the trip for a much larger opening.
+                    here = choices[0][2] if choices else 0.
+                    gain = across[2]
+                    if gain >= BROAD_VIEW and (here < BROAD_VIEW or gain//STOP_AREA > here//STOP_AREA+2):
+                        choices.insert(0, across)
+                    else:
+                        choices.append(across)
             for rank, (chosen, goal, gain) in enumerate(choices):
                 # One depth look on arrival, including intermediate survey stops.
                 if gaze and (at_frontier or gain < BROAD_VIEW):
@@ -565,13 +568,14 @@ class Planner:
                             wait_cause = 'detour'
                             continue
                         return result('TRANSIT', via, gain_m2=gain)
-                if (direct and not cross) or not (yield_gaze or self._busy_crossing(pose, goal, now)):
+                if (direct and not cross and not rank) or not (yield_gaze or self._busy_crossing(pose, goal, now)):
                     return result(move, goal, gain_m2=gain)
-                if cross and rank+1 < len(choices):
+                if rank+1 < len(choices):
                     # A second broad view is worth a detour on this side.
                     # Only take a small gap when it is directly accessible.
                     i, _, alternate_gain = choices[rank+1]
-                    if alternate_gain >= BROAD_VIEW or sight(~safe | (traffic < .46), cols[[i]], rows[[i]], u, v)[0]:
+                    if not crossing[i] and (alternate_gain >= BROAD_VIEW or
+                                            sight(~safe | (traffic < .46), cols[[i]], rows[[i]], u, v)[0]):
                         continue
                 if gaze:
                     break
@@ -596,9 +600,14 @@ class Planner:
         return result('WAIT', wait_cause=wait_cause) if wait_cause else result('DONE')
 
     @staticmethod
-    def _view(kind, clusters, near, far, eligible, g, rows, cols, merit, esdf, grid):
+    def _view(*args):
+        choices = Planner._views(*args)
+        return choices[0] if choices else None
+
+    @staticmethod
+    def _views(kind, clusters, near, far, eligible, g, rows, cols, merit, esdf, grid):
         blocked = grid >= 50
-        best, choice = (-1, 0.), None
+        views = []
         for cx, cy, size in clusters:
             d2 = ((cols-cx)**2+(rows-cy)**2)*g.res**2
             idx = np.flatnonzero(eligible & (d2 >= near**2) & (d2 <= far**2))
@@ -624,8 +633,7 @@ class Planner:
                 score = area//STOP_AREA, merit[i]
             else:
                 area, score = 0., (0, merit[i]*size**.7)
-            if score > best:
-                best = score
-                wx, wy = g.world(cols[i], rows[i])
-                choice = i, (wx, wy, angle+g.origin[2]), area
-        return choice
+            wx, wy = g.world(cols[i], rows[i])
+            views.append((score, (i, (wx, wy, angle+g.origin[2]), area)))
+        views.sort(key=lambda item: item[0], reverse=True)
+        return [view for _, view in views]
