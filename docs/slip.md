@@ -2,7 +2,11 @@
 
 **保留 IMU 主导的转向估计，不给平移加固定折扣。** 两段仿真共 113 个转向时间窗。固定平移时，每一窗用原轮速与 IMU 融合出的偏航角对齐激光，都比用轮式里程计的偏航角速度积分更准。把平移改为 90% 或 110% 都使整体残差变大。两段旧记录都没有 RGB，无法评估[现已可选的视觉融合](#vision)或推断实验室地板的滑移率。
 
-[实车](../robot/config/ekf_rdk.yaml)和[仿真](../sim/config/ekf_sim.yaml)默认都用 30 Hz 平面 EKF：只取 `/odom` 的 vx、vy，偏航和偏航角速度来自 `/imu/data_raw`。不会把轮子估出的转角或 `/cmd_vel` 当作车身真实转角。[仿真适配器](../sim/scripts/sim_sensor_adapter.py)在轮式里程计的偏航角速度绝对值超过 0.05 rad/s 时额外注入转向误差，未对平移注入同样的比例误差。
+[实车](../robot/config/ekf_rdk.yaml)和[仿真](../sim/config/ekf_sim.yaml)默认都用 30 Hz 平面 EKF：只融合 `/odom` 的 vx、vy，偏航和偏航角速度由 IMU 提供。仿真直接读 `/imu/data_raw`。[仿真适配器](../sim/scripts/sim_sensor_adapter.py)在轮式里程计的偏航角速度绝对值超过 0.05 rad/s 时额外注入转向误差，未对平移注入同样的比例误差。
+
+**RDK 停车时怎样防止航向慢慢转走？** [停车校正](../src/wheeltec_fusion/src/stationary_imu.hpp)只作用于 EKF 的 `/imu/stationary_corrected`，诊断仍可读原始 IMU。每包用一次新轮速：轮速源戳须在 IMU 之前 0–30 ms，接收反序时最多等 15 ms。轮速 vx、vy、wz 都为零且陀螺仪 |wz| < 0.008 rad/s 持续 0.5 s，才保持偏航并将送去融合的 wz 置零。起步保留已扣除的偏移，按实际 IMU 增量继续转向，避免跳回漂移后的角度。原戳、横滚与俯仰保留。
+
+没有配对、测量乱序或 IMU 中断超过 150 ms 时重新判断静止。车轮不转、外力又让车极慢地转动时，仅靠这两路传感器难以与漂移区分。[本次停车回放](mapping_trials.md#tf-freshness)没有覆盖实车冷热机和动态转向。
 
 ## 车转得不够，和定位没跟上，是两种问题
 

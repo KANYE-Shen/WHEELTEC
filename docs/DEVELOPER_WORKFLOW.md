@@ -64,7 +64,7 @@ bash sim/run_sim_ui.sh tier1_thin_legs false
 
 **有路为什么不过去？** 建图时开「净空」，红色表示离已知障碍太近，黄色可通行但不够停下来观察。默认通行 / 观察阈值 22 / 32 cm，窄门 16 / 32 cm，脱困放宽 13 / 20 cm。绕行和过街中转点另需 36 cm 转身空间。候选格是距离、净空、访问记录和行人条件初筛后的格子数，不是可达前沿数。未着色仍可能被视线、未知区、动态障碍或 Nav2 代价阻挡。这不是 Nav2 膨胀层的截图。建图全局膨胀半径 36 cm 表示路径代价影响范围，不是硬禁行距离，切换显示不改参数。
 
-若仍有前沿但无观察点，看 `no viewpoint`；等待时查 `wait_cause`。定位中断先看 TF 时差。失败与脱困会自动保存飞行记录；按[失败纠正](failure_learning.md)标注并留出整个场景评估。要区分轮滑与时戳偏差，使用[同窗激光对齐](slip.md)。
+若仍有前沿但无观察点，看 `no viewpoint`；等待时查 `wait_cause`。若绿线出现后跟踪中止，查 `tf_error`、`action_ack_timeout`、`collision_prediction`。用里程计源时间对齐 `map → odom_combined`：只计消息条数会把同一时间戳的重复广播当成更新。详见[0.4 s 窗口对照](mapping_trials.md#tf-freshness)。失败与脱困会自动保存飞行记录；按[失败纠正](failure_learning.md)标注并留出整个场景评估。要区分轮滑与时戳偏差，使用[同窗激光对齐](slip.md)。
 
 定位时若没有全局路径，先用 `ros2 topic info -v /explore/navigation_map` 查发布者是否为 `traffic_map`。建图时发布者是 `explorer_node`。怀疑雷达没进 Nav2 时，在同一仿真域读取生效参数，不要只看话题有订阅：
 
@@ -75,7 +75,7 @@ for name in local_costmap global_costmap; do
 done
 ```
 
-局部静态层应读 `/map`，全局静态层应读 `/explore/navigation_map`。通道历史只影响全局绕行，不保存到地图。实车若要使用新版本，需由维护者另行获准后按下文重新构建，不能只复制 YAML。
+局部 `static_layer` 应读 `/map`，全局静态层应读 `/explore/navigation_map`。只在定位模式再查 `ros2 param get /local_costmap/local_costmap crossings.map_topic`，应为 `/explore/navigation_map`。局部用 `use_maximum: true` 合并，致命阈值 99；全局为 100。历史通道只影响全局绕行，不保存到地图。若重载后停着不走，除了查当前路径上的障碍，还应核对行人经过后 99 格是否已消退。
 
 **不要同时跑网页和验收脚本。** 使用空闲本机 ROS 域；M1、M2 固定域 77，M3 默认 78，M4 固定 79。每条命令单独判断结果，失败时保留首行目录和日志。可按档单独重放，例如 `python3 sim/eval/verify_explore_m3.py 3`。
 
@@ -129,6 +129,7 @@ Astra 离线数据另需 `ros-humble-image-proc` 和 `ros-humble-depth-image-pro
 - **离线传输**：Windows 仓库根目录可用 `powershell -File .\robot\sync_to_robot.ps1`。先读[脚本](../robot/sync_to_robot.ps1)确认目标：它打包 **Git HEAD**，不包括未提交文件；上传到板端默认 `~/WHEELTEC` 并直接解压，**不删除已淘汰文件，也不创建 Git 工作树**。优先用 `-RemoteDir` 指定全新、无空格的绝对路径。静态资源和 Python 原生依赖要分开核验。
 - **只读检查**：在板端仓库根目录运行 `bash robot/deploy_rdk.sh --check-only`。核对控制器、雷达、深度和 RGB 四个设备链接、进程提示和磁盘。进程名不是占用证明；有冲突时查设备所有者，只停止已确认归属的服务。不要全局杀进程或删除共享内存。
 - **编译与自启**：[部署脚本](../robot/deploy_rdk.sh)不带参数安装依赖并构建，指定一种安装方式会同时启用并启动服务。默认工作区 `~/wheeltec_v2_ws`。联网安装系统包需要 sudo；探测不到镜像时跳过 apt，仍需已有 ROS、厂家包和 Web 依赖。缺 STVL 或原生 mux 时走[有限降级](../ARCHITECTURE.md)，须记录实际加载的插件。不要把离线等同于完整功能。
+- **更新建图与定位**：同一提交重建 `wheeltec_fusion`、`wheeltec_slam`、`wheeltec_explore`，同步 launch、YAML 和 Web 桥。仅换 YAML 会让旧 EKF 等不到新 IMU 输入。获准更新且保持停车后，用 `ros2 component list` 核对感知容器里的 `stationary_imu`，用 `ros2 param get /ekf_filter_node imu0` 核对唯一 EKF 订阅 `/imu/stationary_corrected`，对照 `/imu/data_raw` 的原始时间戳与 `/odom`。仿真仍直接用原始 IMU。板端建图用 `ros2 param get /bt_navigator default_server_timeout` 核对 80 ms；定位模式不使用该覆盖。
 - **只装一套**：用户方式 `bash robot/deploy_rdk.sh --install-user-autostart` 由 systemd 用户管理器和 XFCE 启动同一个单元，只迁移本目录旧安装器生成的那条 cron。用户服务依赖用户管理器运行；用 `loginctl show-user "$USER" -p Linger` 核实无人登录时是否可用。系统方式 `bash robot/deploy_rdk.sh --install-service` 需要 sudo。切换作用域前由维护者停用旧单元，确认端口和设备已释放。
 - **上线前**：驱动 [0.3 s 失联停车补丁](../robot/driver/command-expiry.patch)不会随上述编译自动安装到厂家工作区，必须核验运行中的驱动版本和独立停车证据。桌面待命、搬动检测及落差警告不是防坠保护。建图、导航、急停须经现场分项验证，不凭网页颜色放行。
 
