@@ -26,6 +26,7 @@ Work from `main` in an isolated checkout. [Architecture](ARCHITECTURE.md) define
 
 ## Evidence required for the claim
 
-- Run `bash tools/check.sh` in a clean Humble shell and `npm ci && npm test && npm run build` in `web/frontend`. Commit the rebuilt `dist/` with its source. No discovered packages, empty test reports or stale results are not passes. Keep CI read-only and hardware-free.
+- Keep commits single-concern and commit as `Kanye Shen <189834982+KANYE-Shen@users.noreply.github.com>`. Do not grow monoliths (`web/backend/bridge.py`, `esdf_planner.py`, `explorer_node.py`, `motion_gated_slam.cpp`) past the ceilings enforced by `python3 tools/audit_repo_hygiene.py`; extract focused modules first, and keep `sim/config/*` ↔ `robot/config/*` aligned except for explicitly allowlisted hardware differences.
+- Run `python3 tools/audit_repo_hygiene.py`, `bash tools/check.sh` in a clean Humble shell, and `npm ci && npm test && npm run build` in `web/frontend`. Commit the rebuilt `dist/` with its source. No discovered packages, empty test reports or stale results are not passes. Keep CI read-only and hardware-free.
 - For mapping/navigation behavior, use the [Gazebo gates](ARCHITECTURE.md#gates). Separate status, reason, non-empty saves, map quality, cold reload, five goals, E-stop and teardown. Keep the original map and goals. Report both map TF and simulator world errors at completion. A rerun on another map is a different experiment.
 - `COMPLETED`, zero contacts in a stationary run, a green offline check or a simulated goal cannot release hardware. Keep failed stages visible and distinguish blocked downstream stages from executed failures.

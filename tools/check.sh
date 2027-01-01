@@ -7,6 +7,7 @@ export ROS_LOCALHOST_ONLY=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 
 cd "$repo"
+python3 tools/audit_repo_hygiene.py
 for script in robot/*.sh robot/scripts/*.sh sim/*.sh sim/scripts/*.sh; do
   bash -n "$script"
 done
